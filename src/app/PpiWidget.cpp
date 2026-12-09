@@ -13,7 +13,6 @@
 #include <array>
 #include <cmath>
 
-#include "app/Alerts.h"
 #include "app/RadarEngine.h"
 #include "app/Theme.h"
 #include "core/Units.h"
@@ -34,8 +33,16 @@ constexpr double kSymbolSizePx = 8.0;
 constexpr double kPickRadiusPx = 14.0;
 constexpr double kLeaderSeconds = 60.0;  // velocity leader shows 1 minute ahead
 constexpr double kSweepTrailDeg = 50.0;
+constexpr double kAlertRingPx = kSymbolSizePx + 6.0;
 
 unsigned bit(PpiWidget::Layer l) { return 1u << static_cast<unsigned>(l); }
+
+QFont monospaceFont(double pointSize) {
+    QFont f("Monospace");
+    f.setStyleHint(QFont::TypeWriter);
+    f.setPointSizeF(pointSize);
+    return f;
+}
 
 // Simplified MIL-STD-2525 air-track frames: open at the bottom, shape
 // encodes identity so it survives colour-blindness and monochrome displays.
@@ -74,14 +81,16 @@ void drawIdentityFrame(QPainter& p, QPointF c, Identity id, double s) {
 PpiWidget::PpiWidget(const RadarEngine& engine, QWidget* parent)
     : QWidget(parent),
       engine_(engine),
+      labelFont_(monospaceFont(8.0)),
+      overlayFont_(monospaceFont(9.0)),
       displayRange_m_(units::nmToMetres(kRangeScalesNm.back())),
-      alertRange_m_(units::nmToMetres(20.0)),
       layers_(bit(Layer::RawPlots) | bit(Layer::Trails) | bit(Layer::Labels) |
               bit(Layer::VelocityLeaders) | bit(Layer::AlertRing)) {
     setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
     setAttribute(Qt::WA_OpaquePaintEvent);
     setMinimumSize(400, 400);
+    updateProjection();
     connect(&engine_, &RadarEngine::updated, this, qOverload<>(&QWidget::update));
 }
 
@@ -99,6 +108,7 @@ void PpiWidget::setDisplayRange(double metres) {
         return;
     }
     displayRange_m_ = metres;
+    updateProjection();
     emit displayRangeChanged(metres);
     update();
 }
@@ -132,73 +142,41 @@ void PpiWidget::setSelectedTrack(int trackNumber) {
     update();
 }
 
-void PpiWidget::setAlertRange(double metres) {
-    alertRange_m_ = metres;
-    update();
+// ------------------------------------------------------------ static layer
+
+void PpiWidget::resizeEvent(QResizeEvent* event) {
+    updateProjection();
+    QWidget::resizeEvent(event);
 }
 
-// --------------------------------------------------------------- transforms
-
-QPointF PpiWidget::centre() const { return QPointF(width() / 2.0, height() / 2.0); }
-
-double PpiWidget::scopeRadiusPx() const {
-    return std::max(10.0, std::min(width(), height()) / 2.0 - kScopeMarginPx);
+void PpiWidget::updateProjection() {
+    projection_ = ScopeProjection(QSizeF(size()), displayRange_m_, kScopeMarginPx);
+    staticLayer_ = QPixmap();  // rebuilt lazily on the next paint
 }
 
-double PpiWidget::pixelsPerMetre() const { return scopeRadiusPx() / displayRange_m_; }
+void PpiWidget::rebuildStaticLayer() {
+    const qreal dpr = devicePixelRatioF();
+    staticLayer_ = QPixmap(size() * dpr);
+    staticLayer_.setDevicePixelRatio(dpr);
+    staticLayer_.fill(theme::kBackground);
 
-QPointF PpiWidget::toScreen(Vec2 world) const {
-    const double k = pixelsPerMetre();
-    const QPointF c = centre();
-    return {c.x() + world.x * k, c.y() - world.y * k};  // screen y grows downwards
-}
-
-Vec2 PpiWidget::toWorld(QPointF screen) const {
-    const double k = pixelsPerMetre();
-    const QPointF c = centre();
-    return {(screen.x() - c.x()) / k, (c.y() - screen.y()) / k};
-}
-
-// ------------------------------------------------------------------ painting
-
-void PpiWidget::paintEvent(QPaintEvent* /*event*/) {
-    QPainter p(this);
+    QPainter p(&staticLayer_);
     p.setRenderHint(QPainter::Antialiasing);
-    p.fillRect(rect(), theme::kBackground);
-
-    drawScope(p);
-
-    p.save();
-    QPainterPath clip;
-    clip.addEllipse(centre(), scopeRadiusPx(), scopeRadiusPx());
-    p.setClipPath(clip);
-    drawSweep(p);
+    drawScopeFace(p);
     drawRangeRings(p);
-    if (isLayerVisible(Layer::AlertRing)) {
-        drawAlertRing(p);
-    }
-    if (isLayerVisible(Layer::RawPlots)) {
-        drawPlots(p);
-    }
-    drawTracks(p);
-    if (isLayerVisible(Layer::GroundTruth)) {
-        drawTruth(p);  // on top, so tracker error is visible against the symbols
-    }
-    p.restore();
-
     drawBearingScale(p);
-    drawOverlay(p);
 }
 
-void PpiWidget::drawScope(QPainter& p) const {
+void PpiWidget::drawScopeFace(QPainter& p) const {
     p.setPen(QPen(theme::kGrid, 1.5));
     p.setBrush(theme::kScopeFill);
-    p.drawEllipse(centre(), scopeRadiusPx(), scopeRadiusPx());
+    p.drawEllipse(projection_.centre(), projection_.radiusPx(), projection_.radiusPx());
     p.setBrush(Qt::NoBrush);
 }
 
 void PpiWidget::drawRangeRings(QPainter& p) const {
-    const QPointF c = centre();
+    const QPointF c = projection_.centre();
+    const double R = projection_.radiusPx();
     const double ringNm = units::metresToNm(displayRange_m_) / kRingCount;
 
     QFont f = font();
@@ -206,36 +184,31 @@ void PpiWidget::drawRangeRings(QPainter& p) const {
     p.setFont(f);
 
     for (int i = 1; i <= kRingCount; ++i) {
-        const double r = scopeRadiusPx() * i / kRingCount;
+        const double r = R * i / kRingCount;
         p.setPen(QPen(theme::kGrid, 1.0, i == kRingCount ? Qt::SolidLine : Qt::DotLine));
         p.drawEllipse(c, r, r);
         // Ring label on the 045 radial, out of the way of the cardinal lines.
-        const QPointF at = c + QPointF(r * std::sin(units::degToRad(45)) + 3,
-                                       -r * std::cos(units::degToRad(45)) - 3);
         p.setPen(theme::kGridText);
-        p.drawText(at, QString::number(ringNm * i, 'g', 3));
+        p.drawText(c + ScopeProjection::direction(45.0) * r + QPointF(3, -3),
+                   QString::number(ringNm * i, 'g', 3));
     }
 
-    // Faint cardinal radials.
     p.setPen(QPen(theme::kGrid, 1.0, Qt::DotLine));
     for (int b = 0; b < 360; b += 30) {
-        const double rad = units::degToRad(b);
-        const double R = scopeRadiusPx();
-        p.drawLine(c, c + QPointF(R * std::sin(rad), -R * std::cos(rad)));
+        p.drawLine(c, c + ScopeProjection::direction(b) * R);
     }
 }
 
 void PpiWidget::drawBearingScale(QPainter& p) const {
-    const QPointF c = centre();
-    const double R = scopeRadiusPx();
+    const QPointF c = projection_.centre();
+    const double R = projection_.radiusPx();
     QFont f = font();
     f.setPointSizeF(8.5);
     p.setFont(f);
     const QFontMetricsF fm(f);
 
     for (int b = 0; b < 360; b += 5) {
-        const double rad = units::degToRad(b);
-        const QPointF dir(std::sin(rad), -std::cos(rad));
+        const QPointF dir = ScopeProjection::direction(b);
         const double len = (b % 30 == 0) ? 10.0 : (b % 10 == 0 ? 6.0 : 3.0);
         p.setPen(QPen(theme::kGrid, b % 30 == 0 ? 1.5 : 1.0));
         p.drawLine(c + dir * R, c + dir * (R + len));
@@ -251,17 +224,46 @@ void PpiWidget::drawBearingScale(QPainter& p) const {
     }
 }
 
+// ----------------------------------------------------------- dynamic layer
+
+void PpiWidget::paintEvent(QPaintEvent* /*event*/) {
+    if (staticLayer_.isNull()) {
+        rebuildStaticLayer();
+    }
+    QPainter p(this);
+    p.drawPixmap(0, 0, staticLayer_);
+    p.setRenderHint(QPainter::Antialiasing);
+
+    p.save();
+    QPainterPath clip;
+    clip.addEllipse(projection_.centre(), projection_.radiusPx(), projection_.radiusPx());
+    p.setClipPath(clip);
+    drawSweep(p);
+    if (isLayerVisible(Layer::AlertRing)) {
+        drawAlertRing(p);
+    }
+    if (isLayerVisible(Layer::RawPlots)) {
+        drawPlots(p);
+    }
+    drawTracks(p);
+    if (isLayerVisible(Layer::GroundTruth)) {
+        drawTruth(p);  // on top, so tracker error is visible against the symbols
+    }
+    p.restore();
+
+    drawOverlay(p);
+}
+
 void PpiWidget::drawAlertRing(QPainter& p) const {
-    const double r = alertRange_m_ * pixelsPerMetre();
-    QPen pen(theme::kAlertRing, 1.2, Qt::DashLine);
-    p.setPen(pen);
-    p.drawEllipse(centre(), r, r);
+    const double r = engine_.alerts().zoneRange() * projection_.pixelsPerMetre();
+    p.setPen(QPen(theme::kAlertRing, 1.2, Qt::DashLine));
+    p.drawEllipse(projection_.centre(), r, r);
 }
 
 void PpiWidget::drawSweep(QPainter& p) const {
     const double az = engine_.sensor().antennaBearing();
-    const QPointF c = centre();
-    const double R = scopeRadiusPx();
+    const QPointF c = projection_.centre();
+    const double R = projection_.radiusPx();
 
     // QConicalGradient angles are counter-clockwise from 3 o'clock; compass
     // bearings are clockwise from north. The fading trail lies behind the
@@ -279,13 +281,12 @@ void PpiWidget::drawSweep(QPainter& p) const {
     p.drawEllipse(c, R, R);
     p.setBrush(Qt::NoBrush);
 
-    const double rad = units::degToRad(az);
     p.setPen(QPen(theme::kSweep, 1.5));
-    p.drawLine(c, c + QPointF(R * std::sin(rad), -R * std::cos(rad)));
+    p.drawLine(c, c + ScopeProjection::direction(az) * R);
 }
 
 void PpiWidget::drawPlots(QPainter& p) const {
-    const double now = engine_.sensor().currentTime();
+    const double now = engine_.now();
     const double persistence =
         RadarEngine::kPlotPersistenceScans * engine_.sensor().info().rotationPeriod_s;
     p.setPen(Qt::NoPen);
@@ -294,7 +295,7 @@ void PpiWidget::drawPlots(QPainter& p) const {
         QColor col = theme::kPlot;
         col.setAlphaF(static_cast<float>(1.0 - age) * 0.9f);
         p.setBrush(col);
-        p.drawEllipse(toScreen(plot.position), 2.2, 2.2);
+        p.drawEllipse(projection_.toScreen(plot.position), 2.2, 2.2);
     }
     p.setBrush(Qt::NoBrush);
 }
@@ -302,7 +303,7 @@ void PpiWidget::drawPlots(QPainter& p) const {
 void PpiWidget::drawTruth(QPainter& p) const {
     p.setPen(QPen(theme::kTruth, 1.4));
     for (const auto& t : engine_.sensor().groundTruth()) {
-        const QPointF s = toScreen(t.position);
+        const QPointF s = projection_.toScreen(t.position);
         p.drawLine(s + QPointF(-5, -5), s + QPointF(5, 5));
         p.drawLine(s + QPointF(-5, 5), s + QPointF(5, -5));
     }
@@ -326,12 +327,16 @@ void PpiWidget::drawTracks(QPainter& p) const {
     }
 }
 
+bool PpiWidget::blinkPhaseOn() const {
+    return (QDateTime::currentMSecsSinceEpoch() / 500) % 2 == 0;  // 1 Hz
+}
+
 void PpiWidget::drawTrack(QPainter& p, const Track& t) const {
     const QColor colour = theme::identityColour(t.identity);
     // Extrapolate to "now" so symbols glide smoothly between scan updates
     // instead of jumping once per antenna revolution.
-    const Vec2 now = t.predict(engine_.sensor().currentTime());
-    const QPointF pos = toScreen(now);
+    const Vec2 now = t.predict(engine_.now());
+    const QPointF pos = projection_.toScreen(now);
 
     if (isLayerVisible(Layer::Trails)) {
         p.setPen(Qt::NoPen);
@@ -341,17 +346,15 @@ void PpiWidget::drawTrack(QPainter& p, const Track& t) const {
             QColor c = colour;
             c.setAlphaF(static_cast<float>(0.15 + 0.5 * (++i / n)));
             p.setBrush(c);
-            p.drawEllipse(toScreen(h), 1.3, 1.3);
+            p.drawEllipse(projection_.toScreen(h), 1.3, 1.3);
         }
         p.setBrush(Qt::NoBrush);
     }
 
     const bool coasting = t.status == TrackStatus::Coasting;
-    QPen pen(colour, 1.6, coasting ? Qt::DashLine : Qt::SolidLine);
-    p.setPen(pen);
-
     if (isLayerVisible(Layer::VelocityLeaders)) {
-        p.drawLine(pos, toScreen(now + t.velocity * kLeaderSeconds));
+        p.setPen(QPen(colour, 1.6, coasting ? Qt::DashLine : Qt::SolidLine));
+        p.drawLine(pos, projection_.toScreen(now + t.velocity * kLeaderSeconds));
     }
 
     p.setPen(QPen(colour, 1.8, coasting ? Qt::DotLine : Qt::SolidLine));
@@ -361,16 +364,15 @@ void PpiWidget::drawTrack(QPainter& p, const Track& t) const {
     p.drawEllipse(pos, 1.8, 1.8);
     p.setBrush(Qt::NoBrush);
 
-    if (t.isEmergency()) {
-        // Blink at 1 Hz: unmistakable without being a permanent distraction.
-        const bool on = (QDateTime::currentMSecsSinceEpoch() / 500) % 2 == 0;
-        if (on) {
-            p.setPen(QPen(theme::kEmergency, 2.0));
-            p.drawEllipse(pos, kSymbolSizePx + 6, kSymbolSizePx + 6);
-        }
-    } else if (alerts::isZoneViolation(t, alertRange_m_)) {
-        p.setPen(QPen(theme::kAlertRing, 1.5, Qt::DashLine));
-        p.drawEllipse(pos, kSymbolSizePx + 6, kSymbolSizePx + 6);
+    // Alert ring: red for emergencies, orange for zone violations.
+    // Unacknowledged alerts pulse; acknowledged ones stay as a thin steady ring.
+    const auto& alerts = engine_.alerts();
+    if (alerts.hasAlert(t.trackNumber)) {
+        const QColor ringColour = t.isEmergency() ? theme::kEmergency : theme::kAlertRing;
+        const bool pulse = alerts.hasUnacknowledged(t.trackNumber) && blinkPhaseOn();
+        p.setPen(QPen(ringColour, pulse ? 3.0 : 1.2,
+                      t.isEmergency() ? Qt::SolidLine : Qt::DashLine));
+        p.drawEllipse(pos, kAlertRingPx, kAlertRingPx);
     }
 
     if (t.trackNumber == selectedTrack_) {
@@ -380,20 +382,16 @@ void PpiWidget::drawTrack(QPainter& p, const Track& t) const {
     }
 
     if (isLayerVisible(Layer::Labels)) {
-        QFont f("Monospace");
-        f.setStyleHint(QFont::TypeWriter);
-        f.setPointSizeF(8.0);
-        p.setFont(f);
-        const QString fl = t.altitude_ft
-                               ? QString("%1").arg(static_cast<int>(units::feetToFlightLevel(
-                                                       *t.altitude_ft)),
-                                                   3, 10, QChar('0'))
-                               : QString("---");
+        p.setFont(labelFont_);
+        const QString fl =
+            t.altitude_ft ? QString("%1").arg(static_cast<int>(units::feetToFlightLevel(*t.altitude_ft)),
+                                              3, 10, QChar('0'))
+                          : QString("---");
         const QString line1 = QString("%1%2")
                                   .arg(t.trackNumber, 4, 10, QChar('0'))
                                   .arg(t.isEmergency() ? " EMRG" : "");
         const QString line2 =
-            QString("%1 %2").arg(fl).arg(static_cast<int>(std::lround(units::mpsToKnots(t.speed()))));
+            QString("%1 %2").arg(fl).arg(std::lround(units::mpsToKnots(t.speed())));
         const QString line3 =
             t.squawk ? QString("A%1").arg(*t.squawk, 4, 10, QChar('0')) : QString();
 
@@ -408,13 +406,10 @@ void PpiWidget::drawTrack(QPainter& p, const Track& t) const {
 }
 
 void PpiWidget::drawOverlay(QPainter& p) const {
-    QFont f("Monospace");
-    f.setStyleHint(QFont::TypeWriter);
-    f.setPointSizeF(9.0);
-    p.setFont(f);
+    p.setFont(overlayFont_);
     p.setPen(theme::kOverlayText);
 
-    const int simSeconds = static_cast<int>(engine_.sensor().currentTime());
+    const int simSeconds = static_cast<int>(engine_.now());
     const QString time = QString("%1:%2:%3")
                              .arg(simSeconds / 3600, 2, 10, QChar('0'))
                              .arg((simSeconds / 60) % 60, 2, 10, QChar('0'))
@@ -446,7 +441,7 @@ int PpiWidget::trackAt(QPointF pos) const {
         if (!t.isDisplayed()) {
             continue;
         }
-        const QPointF d = toScreen(t.predict(engine_.sensor().currentTime())) - pos;
+        const QPointF d = projection_.toScreen(t.predict(engine_.now())) - pos;
         const double dist = std::hypot(d.x(), d.y());
         if (dist < bestDist) {
             bestDist = dist;
@@ -464,8 +459,7 @@ void PpiWidget::mousePressEvent(QMouseEvent* event) {
 }
 
 void PpiWidget::mouseMoveEvent(QMouseEvent* event) {
-    const Vec2 w = toWorld(event->position());
-    const radar::Polar polar = radar::toPolar(w);
+    const radar::Polar polar = radar::toPolar(projection_.toWorld(event->position()));
     emit cursorMoved(polar.range_m, polar.bearing_deg, polar.range_m <= displayRange_m_);
     QWidget::mouseMoveEvent(event);
 }
@@ -503,19 +497,19 @@ void PpiWidget::contextMenuEvent(QContextMenuEvent* event) {
     setSelectedTrack(tn);
 
     QMenu menu(this);
-    menu.addSection(QString("Track %1 identity").arg(tn, 4, 10, QChar('0')));
-    const std::array<std::pair<const char*, int>, 5> choices{{
-        {"Automatic (from IFF)", -1},
-        {"Friend", static_cast<int>(Identity::Friend)},
-        {"Neutral", static_cast<int>(Identity::Neutral)},
-        {"Unknown", static_cast<int>(Identity::Unknown)},
-        {"Hostile", static_cast<int>(Identity::Hostile)},
-    }};
-    for (const auto& [label, value] : choices) {
-        QAction* a = menu.addAction(label);
-        const int v = value;
+    menu.addSection(QString("Track %1").arg(tn, 4, 10, QChar('0')));
+    if (engine_.alerts().hasUnacknowledged(tn)) {
+        QAction* ack = menu.addAction("Acknowledge alert");
+        connect(ack, &QAction::triggered, this, [this, tn] { emit alertAcknowledgeRequested(tn); });
+        menu.addSeparator();
+    }
+
+    QAction* automatic = menu.addAction("Identity: automatic (from IFF)");
+    connect(automatic, &QAction::triggered, this, [this, tn] { emit identityResetRequested(tn); });
+    for (Identity id : {Identity::Friend, Identity::Neutral, Identity::Unknown, Identity::Hostile}) {
+        QAction* a = menu.addAction(QString("Identity: %1").arg(radar::toString(id)));
         connect(a, &QAction::triggered, this,
-                [this, tn, v] { emit identityChangeRequested(tn, v); });
+                [this, tn, id] { emit identityChangeRequested(tn, id); });
     }
     menu.exec(event->globalPos());
 }

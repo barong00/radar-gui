@@ -67,7 +67,7 @@ Scenario defaultScenario() {
 
     // Small drone: tiny RCS, so detection is intermittent and the track
     // regularly coasts. Shows the operator how confidence is presented.
-    auto d1 = make(TargetKind::SmallDrone, 33, 72, 250, 25, 800, 0.01);
+    auto d1 = make(TargetKind::SmallDrone, 33, 72, 250, 25, 800, 0.02);
     s.targets.push_back(d1);
 
     s.minimumTraffic = 12;

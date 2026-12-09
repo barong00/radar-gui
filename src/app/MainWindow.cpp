@@ -17,11 +17,11 @@
 
 #include <cmath>
 
-#include "app/Alerts.h"
 #include "app/PpiWidget.h"
 #include "app/RadarEngine.h"
 #include "app/Theme.h"
 #include "app/TrackTableModel.h"
+#include "core/AlertMonitor.h"
 #include "core/Simulator.h"
 #include "core/Units.h"
 
@@ -55,7 +55,20 @@ MainWindow::MainWindow(std::uint32_t seed, QWidget* parent) : QMainWindow(parent
     connect(engine_, &RadarEngine::updated, this, &MainWindow::onEngineUpdated);
     connect(ppi_, &PpiWidget::trackSelected, this, &MainWindow::onScopeSelection);
     connect(ppi_, &PpiWidget::cursorMoved, this, &MainWindow::onCursorMoved);
-    connect(ppi_, &PpiWidget::identityChangeRequested, engine_, &RadarEngine::setManualIdentity);
+    // Operator actions go to the engine (the only place state changes), then
+    // the list is refreshed at once instead of waiting for its next 4 Hz tick.
+    connect(ppi_, &PpiWidget::identityChangeRequested, this, [this](int tn, radar::Identity id) {
+        engine_->setManualIdentity(tn, id);
+        model_->refreshNow();
+    });
+    connect(ppi_, &PpiWidget::identityResetRequested, this, [this](int tn) {
+        engine_->clearManualIdentity(tn);
+        model_->refreshNow();
+    });
+    connect(ppi_, &PpiWidget::alertAcknowledgeRequested, this, [this](int tn) {
+        engine_->acknowledgeAlert(tn);
+        model_->refreshNow();
+    });
 
     QSettings settings;
     restoreGeometry(settings.value("window/geometry").toByteArray());
@@ -114,14 +127,22 @@ void MainWindow::buildToolBar() {
     auto* alertNm = new QSpinBox(tb);
     alertNm->setRange(2, 80);
     alertNm->setSuffix(" NM");
-    alertNm->setValue(static_cast<int>(std::lround(units::metresToNm(ppi_->alertRange()))));
+    alertNm->setValue(
+        static_cast<int>(std::lround(units::metresToNm(engine_->alerts().zoneRange()))));
     alertNm->setToolTip("Unknown or hostile tracks inside this range raise an alert");
-    connect(alertNm, qOverload<int>(&QSpinBox::valueChanged), this, [this](int nm) {
-        ppi_->setAlertRange(units::nmToMetres(nm));
-        model_->setAlertRange(units::nmToMetres(nm));
-    });
+    connect(alertNm, qOverload<int>(&QSpinBox::valueChanged), this,
+            [this](int nm) { engine_->setAlertRange(units::nmToMetres(nm)); });
     tb->addWidget(new QLabel("  Alert ", tb));
     tb->addWidget(alertNm);
+
+    QAction* ackAll = tb->addAction("Ack all");
+    ackAll->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_K));
+    ackAll->setToolTip("Acknowledge all alerts (Ctrl+K). Acknowledged alerts stop pulsing "
+                       "but stay listed until the condition clears.");
+    connect(ackAll, &QAction::triggered, this, [this] {
+        engine_->acknowledgeAllAlerts();
+        model_->refreshNow();
+    });
 
     tb->addSeparator();
     const struct {
@@ -154,7 +175,6 @@ void MainWindow::buildToolBar() {
 
 void MainWindow::buildTrackDock() {
     model_ = new TrackTableModel(*engine_, this);
-    model_->setAlertRange(ppi_->alertRange());
     proxy_ = new QSortFilterProxyModel(this);
     proxy_->setSourceModel(model_);
     proxy_->setSortRole(TrackTableModel::SortRole);
@@ -201,6 +221,7 @@ void MainWindow::buildTrackDock() {
 
 void MainWindow::buildStatusBar() {
     alertLabel_ = new QLabel(this);
+    alertLabel_->setTextFormat(Qt::RichText);
     alertLabel_->setStyleSheet(
         QString("color: %1; font-weight: bold;").arg(theme::kEmergency.name()));
     cursorLabel_ = new QLabel(this);
@@ -295,7 +316,8 @@ void MainWindow::updateDetails() {
     html += "<table>";
     html += row.arg("Identity", QString("%1%2").arg(radar::toString(t->identity),
                                                     t->identityManual ? " (operator)" : " (IFF)"));
-    html += row.arg("Status", radar::toString(t->status));
+    html += row.arg("Status", QString("%1%2").arg(radar::toString(t->status),
+                                                  t->isManoeuvring() ? ", manoeuvring" : ""));
     html += row.arg("Position", QString("%1° / %2 NM").arg(polar.bearing_deg, 5, 'f', 1, QChar('0'))
                                     .arg(units::metresToNm(polar.range_m), 0, 'f', 1));
     html += row.arg("Course / speed", QString("%1° / %2 kt")
@@ -303,6 +325,12 @@ void MainWindow::updateDetails() {
                                           .arg(std::lround(units::mpsToKnots(t->speed()))));
     html += row.arg("Altitude", fl);
     html += row.arg("SSR code", ssr);
+    const auto& alerts = engine_->alerts();
+    if (alerts.hasAlert(t->trackNumber)) {
+        html += row.arg("Alert", alerts.hasUnacknowledged(t->trackNumber)
+                                     ? "<b style='color:#ff6060'>ACTIVE \u2014 right-click to acknowledge</b>"
+                                     : QString("acknowledged"));
+    }
     html += row.arg("Updates", QString("%1 (last %2 s ago)")
                                    .arg(t->hits)
                                    .arg(engine_->sensor().currentTime() - t->lastUpdate_s, 0, 'f', 1));
@@ -311,18 +339,32 @@ void MainWindow::updateDetails() {
 }
 
 void MainWindow::updateAlerts() {
-    QStringList items;
-    for (const auto& t : engine_->tracker().tracks()) {
-        if (!t.isDisplayed()) {
+    const auto& monitor = engine_->alerts();
+    QStringList active;
+    int acknowledged = 0;
+    for (const radar::Alert& a : monitor.alerts()) {
+        if (a.acknowledged) {
+            ++acknowledged;
             continue;
         }
-        if (t.isEmergency()) {
-            items << QString("%1 SQUAWK %2").arg(trackNumberText(t.trackNumber)).arg(*t.squawk);
-        } else if (alerts::isZoneViolation(t, ppi_->alertRange())) {
-            items << QString("%1 %2 INSIDE %3 NM")
-                         .arg(trackNumberText(t.trackNumber), QString(radar::toString(t.identity)).toUpper())
-                         .arg(std::lround(units::metresToNm(ppi_->alertRange())));
+        const radar::Track* t = engine_->tracker().findByTrackNumber(a.trackNumber);
+        if (t == nullptr) {
+            continue;
+        }
+        if (a.type == radar::AlertType::Emergency) {
+            active << QString("%1 SQUAWK %2")
+                          .arg(trackNumberText(a.trackNumber))
+                          .arg(t->squawk.value_or(0), 4, 10, QChar('0'));
+        } else {
+            active << QString("%1 %2 INSIDE %3 NM")
+                          .arg(trackNumberText(a.trackNumber),
+                               QString(radar::toString(t->identity)).toUpper())
+                          .arg(std::lround(units::metresToNm(monitor.zoneRange())));
         }
     }
-    alertLabel_->setText(items.isEmpty() ? QString() : "⚠ " + items.join("   ⚠ "));
+    QString text = active.isEmpty() ? QString() : "\u26a0 " + active.join("   \u26a0 ");
+    if (acknowledged > 0) {
+        text += QString("   <span style='color:#999'>(%1 acknowledged)</span>").arg(acknowledged);
+    }
+    alertLabel_->setText(text);
 }

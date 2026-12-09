@@ -28,6 +28,8 @@ struct Track {
     double created_s{0.0};
     double lastUpdate_s{0.0};
     int hits{0};
+    int manoeuvreUpdatesLeft{0};  // > 0 while high filter gains are in use
+    int largeResiduals{0};        // consecutive updates with a large residual
 
     Identity identity{Identity::Unknown};
     bool identityManual{false};
@@ -37,6 +39,7 @@ struct Track {
 
     std::deque<Vec2> history;  // past filtered positions, oldest first
 
+    bool isManoeuvring() const { return manoeuvreUpdatesLeft > 0; }
     bool isDisplayed() const { return status != TrackStatus::Tentative; }
     double speed() const { return velocity.norm(); }
     double heading() const { return headingOf(velocity); }
@@ -54,6 +57,25 @@ struct TrackerParams {
     // "expanding memory" gains so new tracks converge quickly.
     double alpha{0.5};
     double beta{0.2};
+
+    // Expected sensor accuracy (1 sigma). Used to judge whether a residual
+    // is "just noise" or a real manoeuvre.
+    double rangeSigma_m{50.0};
+    double bearingSigma_deg{0.15};
+
+    // Simple manoeuvre detection: a residual larger than manoeuvreSigmas
+    // times the expected measurement noise means the target is probably
+    // turning or accelerating, so the filter switches to the high gains
+    // below for a few updates to follow it, then relaxes again.
+    // One large residual may just be a clutter plot that fell in the gate,
+    // so it takes manoeuvreConfirmUpdates in a row to switch.
+    // (A light-weight, explainable stand-in for an IMM filter.)
+    double manoeuvreSigmas{4.0};
+    double manoeuvreMinResidual_m{300.0};  // floor: close in, noise alone is tiny
+    double manoeuvreAlpha{0.8};
+    double manoeuvreBeta{0.5};
+    int manoeuvreHoldUpdates{3};
+    int manoeuvreConfirmUpdates{2};
 
     // Association gates.
     double gateBase_m{1200.0};          // confirmed track, covers noise + small error
@@ -98,6 +120,7 @@ public:
 private:
     double gateFor(const Track& t, double dt_s) const;
     int hitsRequiredToConfirm(const Track& t) const;
+    double measurementSigma_m(double range_m) const;
     void update(Track& t, const Plot& plot);
     void applyIff(Track& t, const Plot& plot);
     void startTentative(const Plot& plot);

@@ -9,6 +9,7 @@ if(NOT GTest_FOUND)
 endif()
 
 add_executable(radar_core_tests
+    AlertMonitorTest.cpp
     GeometryTest.cpp
     SimulatorTest.cpp
     TrackerTest.cpp
@@ -18,3 +19,14 @@ radar_set_warnings(radar_core_tests)
 
 include(GoogleTest)
 gtest_discover_tests(radar_core_tests)
+
+# Display arithmetic is tested only when the Qt front end is built; it needs
+# QtCore value types (QPointF) but no widgets or display.
+if(RADAR_BUILD_GUI)
+    find_package(Qt6 REQUIRED COMPONENTS Core)
+    add_executable(radar_display_tests ScopeProjectionTest.cpp)
+    target_include_directories(radar_display_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(radar_display_tests PRIVATE radar_core Qt6::Core GTest::gtest_main)
+    radar_set_warnings(radar_display_tests)
+    gtest_discover_tests(radar_display_tests)
+endif()

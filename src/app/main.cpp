@@ -52,7 +52,8 @@ int main(int argc, char* argv[]) {
     QCommandLineOption selectOpt("select", "Track number to select (screenshot mode).", "tn");
     QCommandLineOption rangeOpt("range", "Initial display range in NM.", "nm");
     QCommandLineOption truthOpt("truth", "Show simulator ground truth.");
-    parser.addOptions({seedOpt, shotOpt, warmOpt, selectOpt, rangeOpt, truthOpt});
+    QCommandLineOption ackOpt("acknowledge", "Acknowledge all alerts (screenshot mode).");
+    parser.addOptions({seedOpt, shotOpt, warmOpt, selectOpt, rangeOpt, truthOpt, ackOpt});
     parser.process(app);
 
     MainWindow window(parser.value(seedOpt).toUInt());
@@ -70,6 +71,9 @@ int main(int argc, char* argv[]) {
         window.resize(1600, 960);
         window.show();
         window.engine().fastForward(parser.value(warmOpt).toDouble());
+        if (parser.isSet(ackOpt)) {
+            window.engine().acknowledgeAllAlerts();
+        }
         if (parser.isSet(selectOpt)) {
             window.scope().setSelectedTrack(parser.value(selectOpt).toInt());
         }

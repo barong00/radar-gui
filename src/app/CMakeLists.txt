@@ -5,7 +5,7 @@ set(CMAKE_AUTOMOC ON)
 qt_add_executable(radar_gui
     main.cpp
     Theme.h
-    Alerts.h
+    ScopeProjection.h
     RadarEngine.h       RadarEngine.cpp
     PpiWidget.h         PpiWidget.cpp
     TrackTableModel.h   TrackTableModel.cpp

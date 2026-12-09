@@ -200,3 +200,35 @@ TEST(Tracker, ClutterZoneNeedsMoreHitsToConfirm) {
     const Tracker five = trackStraightLine(5, {0, 5'000}, {0, 50});
     EXPECT_EQ(displayed(five).size(), 1u);
 }
+
+TEST(Tracker, FollowsHardTurnWithoutTrackBreak) {
+    // 290 m/s, 3 deg/s turn (about 1.5 g) after a straight leg, with one
+    // missed scan in the middle of the turn - as when the target crosses
+    // the MTI notch.
+    Tracker tr;
+    Vec2 pos{0, 60'000};
+    double heading = 180.0;
+    const double speed = 290.0;
+    int trackNumber = 0;
+    for (int k = 0; k < 30; ++k) {
+        const double t = k * kScan;
+        if (k != 15) {
+            tr.process(sweepWith(t, {plotAt(t, pos)}));
+        }
+        if (k >= 3) {
+            const auto d = displayed(tr);
+            ASSERT_EQ(d.size(), 1u) << "scan " << k;
+            if (trackNumber == 0) {
+                trackNumber = d[0]->trackNumber;
+            }
+            EXPECT_EQ(d[0]->trackNumber, trackNumber) << "track broke at scan " << k;
+        }
+        // Advance the true target over one scan in small steps.
+        for (int s = 0; s < 40; ++s) {
+            if (k >= 8) {
+                heading += 3.0 * kScan / 40.0;
+            }
+            pos += toCartesian({speed * kScan / 40.0, heading});
+        }
+    }
+}

@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <limits>
 #include <cmath>
+#include <map>
 
 #include "core/Simulator.h"
 #include "core/Tracker.h"
@@ -24,12 +25,14 @@ int main(int argc, char** argv) {
     constexpr double kEvalEvery_s = 4.0;
 
     long falseNear = 0;
+    long trackBreaks = 0;
     long samples = 0, matched = 0, falseTracks = 0, displayed = 0;
     double sqErr = 0.0, sqSpeedErr = 0.0;
 
     for (int seed = 1; seed <= seeds; ++seed) {
         Simulator sim(RadarParams{}, defaultScenario(), static_cast<std::uint32_t>(seed));
         Tracker tracker;
+        std::map<int, int> heldBy;  // truth id -> track number last matched
         double nextEval = 60.0;  // allow one minute to initialise
         const long steps = std::lround(minutes * 60.0 / dt);
         for (long i = 0; i < steps; ++i) {
@@ -56,6 +59,11 @@ int main(int argc, char** argv) {
                     if (d < best) { best = d; bestTrack = &t; }
                 }
                 if (bestTrack && best < kMatch_m) {
+                    auto it = heldBy.find(tgt.id);
+                    if (it != heldBy.end() && it->second != bestTrack->trackNumber) {
+                        ++trackBreaks;  // same aircraft, different track number
+                    }
+                    heldBy[tgt.id] = bestTrack->trackNumber;
                     ++matched;
                     sqErr += best * best;
                     const double se = bestTrack->speed() - tgt.velocity.norm();
@@ -84,5 +92,8 @@ int main(int argc, char** argv) {
                 100.0 * static_cast<double>(falseTracks) / static_cast<double>(displayed));
     std::printf("  of which < 10 km  : %.2f %%\n",
                 100.0 * static_cast<double>(falseNear) / static_cast<double>(displayed));
+    std::printf("track breaks        : %.2f per target-hour\n",
+                static_cast<double>(trackBreaks) /
+                    (static_cast<double>(samples) * kEvalEvery_s / 3600.0));
     return 0;
 }

@@ -24,6 +24,7 @@ RadarEngine::RadarEngine(SensorFactory factory, QObject* parent)
 void RadarEngine::restart(SensorFactory factory) {
     sensor_ = factory();
     tracker_ = radar::Tracker(trackerParamsFor(*sensor_));
+    alerts_.clear();
     recentPlots_.clear();
     wallClock_.restart();
     emit updated();
@@ -32,24 +33,39 @@ void RadarEngine::restart(SensorFactory factory) {
 void RadarEngine::setPaused(bool paused) {
     paused_ = paused;
     wallClock_.restart();  // don't "catch up" the paused interval on resume
+    emit updated();
 }
 
-void RadarEngine::setManualIdentity(int trackNumber, int identityOrAuto) {
-    std::optional<radar::Identity> id;
-    if (identityOrAuto >= 0) {
-        id = static_cast<radar::Identity>(identityOrAuto);
-    }
-    tracker_.setManualIdentity(trackNumber, id);
+void RadarEngine::setManualIdentity(int trackNumber, radar::Identity identity) {
+    tracker_.setManualIdentity(trackNumber, identity);
+    alerts_.update(tracker_.tracks(), now());  // identity changes zone alerts
+    emit updated();
+}
+
+void RadarEngine::clearManualIdentity(int trackNumber) {
+    tracker_.setManualIdentity(trackNumber, std::nullopt);
+    alerts_.update(tracker_.tracks(), now());
+    emit updated();
+}
+
+void RadarEngine::acknowledgeAlert(int trackNumber) {
+    alerts_.acknowledge(trackNumber);
+    emit updated();
+}
+
+void RadarEngine::acknowledgeAllAlerts() {
+    alerts_.acknowledgeAll();
+    emit updated();
+}
+
+void RadarEngine::setAlertRange(double metres) {
+    alerts_.setZoneRange(metres);
+    alerts_.update(tracker_.tracks(), now());
     emit updated();
 }
 
 void RadarEngine::fastForward(double seconds) {
-    double remaining = seconds;
-    while (remaining > 1e-9) {
-        const double dt = std::min(kMaxStep_s, remaining);
-        step(dt);
-        remaining -= dt;
-    }
+    advanceBy(seconds);
     emit updated();
 }
 
@@ -60,13 +76,18 @@ void RadarEngine::onTimer() {
     }
     // Clamp so a stalled event loop (debugger, window drag) does not
     // trigger a huge burst of catch-up work.
-    double remaining = std::min(wall, 0.25) * timeScale_;
+    advanceBy(std::min(wall, 0.25) * timeScale_);
+    emit updated();
+}
+
+void RadarEngine::advanceBy(double seconds) {
+    double remaining = seconds;
     while (remaining > 1e-9) {
         const double dt = std::min(kMaxStep_s, remaining);
         step(dt);
         remaining -= dt;
     }
-    emit updated();
+    alerts_.update(tracker_.tracks(), now());
 }
 
 void RadarEngine::step(double dt_s) {
@@ -77,8 +98,7 @@ void RadarEngine::step(double dt_s) {
 }
 
 void RadarEngine::prunePlots() {
-    const double cutoff =
-        sensor_->currentTime() - kPlotPersistenceScans * sensor_->info().rotationPeriod_s;
+    const double cutoff = now() - kPlotPersistenceScans * sensor_->info().rotationPeriod_s;
     while (!recentPlots_.empty() && recentPlots_.front().time_s < cutoff) {
         recentPlots_.pop_front();
     }

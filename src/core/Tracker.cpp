@@ -1,6 +1,7 @@
 #include "core/Tracker.h"
 
 #include <algorithm>
+#include <cmath>
 #include <tuple>
 
 namespace radar {
@@ -63,6 +64,12 @@ double Tracker::gateFor(const Track& t, double dt_s) const {
         return params_.maxTargetSpeed_mps * dt_s + params_.gateBase_m;
     }
     return params_.gateBase_m + 0.5 * params_.maxAcceleration_mps2 * dt_s * dt_s;
+}
+
+double Tracker::measurementSigma_m(double range_m) const {
+    // Bearing error turns into a cross-range error that grows with range.
+    const double crossRange = range_m * params_.bearingSigma_deg * 3.14159265358979323846 / 180.0;
+    return std::hypot(params_.rangeSigma_m, crossRange);
 }
 
 int Tracker::hitsRequiredToConfirm(const Track& t) const {
@@ -133,13 +140,26 @@ void Tracker::update(Track& t, const Plot& plot) {
     } else {
         // Alpha-beta update. Gains start from the expanding-memory values
         // (equivalent to a least-squares fit over the first k plots) and
-        // settle to the steady-state gains.
-        const double k = static_cast<double>(t.hits + 1);
-        const double alpha = std::max(params_.alpha, 2.0 * (2.0 * k - 1.0) / (k * (k + 1.0)));
-        const double beta = std::max(params_.beta, 6.0 / (k * (k + 1.0)));
-
+        // settle to the steady-state gains; a detected manoeuvre raises them.
         const Vec2 predicted = t.predict(plot.time_s);
         const Vec2 residual = plot.position - predicted;
+        const double noise = measurementSigma_m(plot.polar.range_m);
+        const double threshold =
+            std::max(params_.manoeuvreMinResidual_m, params_.manoeuvreSigmas * noise);
+        t.largeResiduals = residual.norm() > threshold ? t.largeResiduals + 1 : 0;
+        if (t.isDisplayed() && t.largeResiduals >= params_.manoeuvreConfirmUpdates) {
+            t.manoeuvreUpdatesLeft = params_.manoeuvreHoldUpdates;
+        }
+
+        const double k = static_cast<double>(t.hits + 1);
+        double alpha = std::max(params_.alpha, 2.0 * (2.0 * k - 1.0) / (k * (k + 1.0)));
+        double beta = std::max(params_.beta, 6.0 / (k * (k + 1.0)));
+        if (t.manoeuvreUpdatesLeft > 0) {
+            alpha = std::max(alpha, params_.manoeuvreAlpha);
+            beta = std::max(beta, params_.manoeuvreBeta);
+            --t.manoeuvreUpdatesLeft;
+        }
+
         t.position = predicted + residual * alpha;
         t.velocity += residual * (beta / dt);
     }

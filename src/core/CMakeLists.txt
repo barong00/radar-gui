@@ -5,6 +5,7 @@
 add_library(radar_core STATIC
     Geometry.cpp
     Types.cpp
+    AlertMonitor.cpp
     Simulator.cpp
     Scenario.cpp
     Tracker.cpp
