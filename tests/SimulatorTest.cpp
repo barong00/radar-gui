@@ -37,7 +37,8 @@ TEST(Simulator, AntennaCompletesOneRotationPerPeriod) {
         swept += sim.advance(T / 80.0).sweep_deg;
     }
     EXPECT_NEAR(swept, 360.0, 1e-9);
-    EXPECT_NEAR(sim.antennaBearing(), 0.0, 1e-6);
+    // Accumulated rounding may land on 359.999..., so compare across the wrap.
+    EXPECT_NEAR(bearingDifference(sim.antennaBearing(), 0.0), 0.0, 1e-6);
     EXPECT_NEAR(sim.currentTime(), T, 1e-9);
 }
 

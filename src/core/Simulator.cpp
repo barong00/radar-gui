@@ -116,6 +116,9 @@ void Simulator::detectTargets(SweepData& out) {
 
 void Simulator::addFalseAlarms(SweepData& out) {
     const double expected = params_.falseAlarmsPerScan * out.sweep_deg / 360.0;
+    if (expected <= 0.0) {
+        return;  // poisson_distribution requires mean > 0 (MSVC asserts on it)
+    }
     std::poisson_distribution<int> count(expected);
     std::uniform_real_distribution<double> u(0.0, 1.0);
 

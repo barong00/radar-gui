@@ -5,3 +5,7 @@ cmake-build-*/
 .idea/
 *.user
 compile_commands.json
+out/
+.vs/
+CMakeSettings.json
+CMakeUserPresets.json
