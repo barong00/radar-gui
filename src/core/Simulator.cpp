@@ -18,6 +18,20 @@ double detectionProbability(const RadarParams& p, double range_m, double rcs_m2)
     return 1.0 / (1.0 + std::exp(-(snr - p.detectionThreshold_db) / p.pdSlope_db));
 }
 
+double radarHorizon_m(double antennaHeight_m, double targetHeight_m) {
+    const double ha = std::max(antennaHeight_m, 0.0);
+    const double ht = std::max(targetHeight_m, 0.0);
+    return 4'120.0 * (std::sqrt(ha) + std::sqrt(ht));
+}
+
+double radialSpeed(Vec2 position, Vec2 velocity) {
+    const double r = position.norm();
+    if (r < 1e-9) {
+        return 0.0;
+    }
+    return (position.x * velocity.x + position.y * velocity.y) / r;
+}
+
 Simulator::Simulator(RadarParams params, Scenario scenario, std::uint32_t seed)
     : params_(params), scenario_(std::move(scenario)), rng_(seed) {
     for (const auto& spec : scenario_.targets) {
@@ -96,7 +110,12 @@ void Simulator::detectTargets(SweepData& out) {
         if (!bearingInSweep(truth.bearing_deg, out.startBearing_deg, out.sweep_deg)) {
             continue;
         }
-        if (u(rng_) >= detectionProbability(params_, truth.range_m, t.spec.rcs_m2)) {
+        if (params_.earthCurvature &&
+            truth.range_m > radarHorizon_m(params_.antennaHeight_m,
+                                           t.spec.altitude_ft * units::kMetresPerFoot)) {
+            continue;  // below the horizon: no primary echo and no IFF reply
+        }
+        if (u(rng_) >= probabilityOfDetection(t, truth)) {
             continue;  // missed this scan
         }
 
@@ -114,17 +133,33 @@ void Simulator::detectTargets(SweepData& out) {
     }
 }
 
+double Simulator::probabilityOfDetection(const Target& t, Polar truth) const {
+    double pd = detectionProbability(params_, truth.range_m, t.spec.rcs_m2);
+    const Vec2 velocity = toCartesian({t.spec.speed_mps, t.heading_deg});
+    if (std::abs(radialSpeed(t.position, velocity)) < params_.mtiNotch_mps) {
+        pd *= params_.mtiNotchPdFactor;
+    }
+    return pd;
+}
+
 void Simulator::addFalseAlarms(SweepData& out) {
-    const double expected = params_.falseAlarmsPerScan * out.sweep_deg / 360.0;
-    if (expected <= 0.0) {
+    addRandomPlots(out, params_.falseAlarmsPerScan, params_.minRange_m, params_.maxRange_m);
+    addRandomPlots(out, params_.groundClutterPerScan, params_.minRange_m,
+                   params_.groundClutterRange_m);
+}
+
+void Simulator::addRandomPlots(SweepData& out, double perScan, double minRange_m,
+                               double maxRange_m) {
+    const double expected = perScan * out.sweep_deg / 360.0;
+    if (expected <= 0.0 || maxRange_m <= minRange_m) {
         return;  // poisson_distribution requires mean > 0 (MSVC asserts on it)
     }
     std::poisson_distribution<int> count(expected);
     std::uniform_real_distribution<double> u(0.0, 1.0);
 
     const int n = count(rng_);
-    const double rMin2 = params_.minRange_m * params_.minRange_m;
-    const double rMax2 = params_.maxRange_m * params_.maxRange_m;
+    const double rMin2 = minRange_m * minRange_m;
+    const double rMax2 = maxRange_m * maxRange_m;
     for (int i = 0; i < n; ++i) {
         // sqrt of a uniform in r^2 gives a uniform density over area.
         const double r = std::sqrt(rMin2 + u(rng_) * (rMax2 - rMin2));

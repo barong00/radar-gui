@@ -60,8 +60,9 @@ Scenario defaultScenario() {
     h1.squawk = 7000;
     s.targets.push_back(h1);
 
-    // Silent fast mover inbound from the south: no IFF reply at all.
-    auto u1 = make(TargetKind::Fighter, 115, 165, 342, 260, 3000, 2);
+    // Silent, low-level fast mover inbound from the south: no IFF reply, and
+    // at 300 ft it stays below the radar horizon until ~55 km - a "pop-up".
+    auto u1 = make(TargetKind::Fighter, 115, 165, 342, 260, 300, 2);
     s.targets.push_back(u1);
 
     // Small drone: tiny RCS, so detection is intermittent and the track

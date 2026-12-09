@@ -23,6 +23,7 @@ int main(int argc, char** argv) {
     constexpr double kMatch_m = 2'000.0;
     constexpr double kEvalEvery_s = 4.0;
 
+    long falseNear = 0;
     long samples = 0, matched = 0, falseTracks = 0, displayed = 0;
     double sqErr = 0.0, sqSpeedErr = 0.0;
 
@@ -40,8 +41,11 @@ int main(int argc, char** argv) {
             const auto truth = sim.groundTruth();
 
             for (const auto& tgt : truth) {
-                if (tgt.position.norm() > sim.params().maxRange_m * 0.95) {
-                    continue;  // still entering coverage
+                const double horizon = radarHorizon_m(sim.params().antennaHeight_m,
+                                                      tgt.altitude_ft * 0.3048);
+                if (tgt.position.norm() > sim.params().maxRange_m * 0.95 ||
+                    tgt.position.norm() > horizon) {
+                    continue;  // still entering coverage, or below the horizon
                 }
                 ++samples;
                 double best = std::numeric_limits<double>::max();
@@ -66,6 +70,7 @@ int main(int argc, char** argv) {
                     near = near || (t.predict(sim.currentTime()) - tgt.position).norm() < kMatch_m;
                 }
                 falseTracks += near ? 0 : 1;
+                if (!near && t.position.norm() < 10'000) ++falseNear;
             }
         }
     }
@@ -77,5 +82,7 @@ int main(int argc, char** argv) {
     std::printf("speed RMS error     : %.1f m/s\n", std::sqrt(sqSpeedErr / static_cast<double>(matched)));
     std::printf("false track ratio   : %.2f %% of displayed track-samples\n",
                 100.0 * static_cast<double>(falseTracks) / static_cast<double>(displayed));
+    std::printf("  of which < 10 km  : %.2f %%\n",
+                100.0 * static_cast<double>(falseNear) / static_cast<double>(displayed));
     return 0;
 }

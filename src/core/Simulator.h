@@ -29,9 +29,32 @@ struct RadarParams {
     double detectionThreshold_db{13.0};
     double pdSlope_db{2.0};
 
-    double falseAlarmsPerScan{8.0};    // clutter / noise plots per full rotation
+    double falseAlarmsPerScan{8.0};    // thermal-noise plots per rotation, anywhere in coverage
     double iffReplyProbability{0.97};
+
+    // Line of sight. Radar waves travel in (nearly) straight lines, so the
+    // earth's curvature hides low targets beyond the radar horizon.
+    double antennaHeight_m{15.0};
+    bool earthCurvature{true};
+
+    // MTI (moving target indication) removes echoes with ~zero Doppler to
+    // suppress ground clutter. Side effect: a target flying tangentially
+    // (radial speed near zero) is suppressed too - the "blind speed" notch.
+    double mtiNotch_mps{8.0};          // |radial speed| below this is attenuated
+    double mtiNotchPdFactor{0.1};      // Pd multiplier inside the notch
+
+    // Ground clutter that leaks through MTI, concentrated near the radar.
+    double groundClutterPerScan{3.0};
+    double groundClutterRange_m{8'000.0};
 };
+
+// Maximum line-of-sight range for a target at the given height, using the
+// standard 4/3-earth-radius model for atmospheric refraction:
+//   d[km] = 4.12 * (sqrt(h_antenna[m]) + sqrt(h_target[m]))
+double radarHorizon_m(double antennaHeight_m, double targetHeight_m);
+
+// Component of the target velocity along the line of sight (positive = receding).
+double radialSpeed(Vec2 position, Vec2 velocity);
 
 // Probability of detection for a target of given RCS at given range.
 double detectionProbability(const RadarParams& p, double range_m, double rcs_m2);
@@ -66,6 +89,8 @@ private:
     void maintainTraffic();
     void detectTargets(SweepData& out);
     void addFalseAlarms(SweepData& out);
+    void addRandomPlots(SweepData& out, double perScan, double minRange_m, double maxRange_m);
+    double probabilityOfDetection(const Target& t, Polar truth) const;
     Plot makePlot(Polar truth, double snr_db);
 
     RadarParams params_;

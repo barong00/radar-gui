@@ -65,6 +65,11 @@ double Tracker::gateFor(const Track& t, double dt_s) const {
     return params_.gateBase_m + 0.5 * params_.maxAcceleration_mps2 * dt_s * dt_s;
 }
 
+int Tracker::hitsRequiredToConfirm(const Track& t) const {
+    return t.position.norm() < params_.clutterZoneRange_m ? params_.hitsToConfirmInClutterZone
+                                                         : params_.hitsToConfirm;
+}
+
 void Tracker::process(const SweepData& sweep) {
     const double minInterval = params_.minUpdateIntervalScans * params_.scanPeriod_s;
 
@@ -148,11 +153,9 @@ void Tracker::update(Track& t, const Plot& plot) {
         t.history.pop_front();
     }
 
-    if (t.status == TrackStatus::Tentative && t.hits >= params_.hitsToConfirm) {
+    if (t.status == TrackStatus::Tentative && t.hits >= hitsRequiredToConfirm(t)) {
         t.trackNumber = nextTrackNumber_;
         nextTrackNumber_ = nextTrackNumber_ % 9999 + 1;  // 4-digit track numbers
-    }
-    if (t.hits >= params_.hitsToConfirm) {
         t.status = TrackStatus::Confirmed;
     }
 }

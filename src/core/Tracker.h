@@ -61,6 +61,10 @@ struct TrackerParams {
     double maxTargetSpeed_mps{700.0};   // bounds the gate of a single-plot track
 
     int hitsToConfirm{3};
+    // Clutter map (simplified): inside this range ground clutter is dense,
+    // so a track needs more consecutive hits before the operator sees it.
+    double clutterZoneRange_m{10'000.0};
+    int hitsToConfirmInClutterZone{5};
     double coastAfterScans{1.5};
     double dropTentativeAfterScans{1.6};
     double dropConfirmedAfterScans{4.5};
@@ -93,6 +97,7 @@ public:
 
 private:
     double gateFor(const Track& t, double dt_s) const;
+    int hitsRequiredToConfirm(const Track& t) const;
     void update(Track& t, const Plot& plot);
     void applyIff(Track& t, const Plot& plot);
     void startTentative(const Plot& plot);

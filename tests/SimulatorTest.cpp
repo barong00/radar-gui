@@ -13,10 +13,24 @@ Scenario singleTarget(TargetSpec spec) {
     return s;
 }
 
+// An idealised radar: no clutter, no horizon, no MTI notch. Lets each test
+// switch on exactly the effect it is about.
 RadarParams noClutter() {
     RadarParams p;
     p.falseAlarmsPerScan = 0.0;
+    p.groundClutterPerScan = 0.0;
+    p.earthCurvature = false;
+    p.mtiNotchPdFactor = 1.0;
     return p;
+}
+
+int countPlots(Simulator& sim, int scans) {
+    int n = 0;
+    const int steps = scans * 80;
+    for (int i = 0; i < steps; ++i) {
+        n += static_cast<int>(sim.advance(sim.info().rotationPeriod_s / 80.0).plots.size());
+    }
+    return n;
 }
 
 }  // namespace
@@ -117,4 +131,75 @@ TEST(Simulator, KeepsMinimumTrafficAirborne) {
         sim.advance(0.05);
     }
     EXPECT_GE(sim.groundTruth().size(), 9u);
+}
+
+TEST(RadarPhysics, HorizonFollowsFourThirdsEarthModel) {
+    EXPECT_NEAR(radarHorizon_m(15.0, 0.0), 15'960.0, 50.0);
+    EXPECT_NEAR(radarHorizon_m(15.0, 300 * 0.3048), 55'350.0, 100.0);  // 300 ft
+    EXPECT_GT(radarHorizon_m(15.0, 10'000.0), radarHorizon_m(15.0, 1'000.0));
+}
+
+TEST(RadarPhysics, RadialSpeedSign) {
+    EXPECT_NEAR(radialSpeed({0, 10'000}, {0, 100}), 100.0, 1e-9);   // receding
+    EXPECT_NEAR(radialSpeed({0, 10'000}, {0, -100}), -100.0, 1e-9); // approaching
+    EXPECT_NEAR(radialSpeed({0, 10'000}, {100, 0}), 0.0, 1e-9);     // tangential
+}
+
+TEST(RadarPhysics, LowTargetIsHiddenBeyondHorizon) {
+    RadarParams p = noClutter();
+    p.earthCurvature = true;
+
+    TargetSpec low;
+    low.start = {80'000.0, 30.0};
+    low.heading_deg = 30.0;  // slowly receding, well outside the MTI notch
+    low.speed_mps = 50.0;
+    low.altitude_ft = 300.0;  // horizon ~55 km
+    low.rcs_m2 = 50.0;
+    low.squawk = 1234;
+    Simulator far(p, singleTarget(low), 5);
+    EXPECT_EQ(countPlots(far, 5), 0);
+
+    low.start = {30'000.0, 30.0};
+    Simulator near(p, singleTarget(low), 5);
+    EXPECT_GE(countPlots(near, 5), 4);
+}
+
+TEST(RadarPhysics, TangentialTargetFallsIntoMtiNotch) {
+    RadarParams p = noClutter();
+    p.mtiNotchPdFactor = 0.1;
+
+    // Orbit centred on the radar: always flying across the line of sight.
+    TargetSpec orbit;
+    orbit.start = {40'000.0, 0.0};
+    orbit.heading_deg = 90.0;
+    orbit.speed_mps = 200.0;
+    orbit.turnRate_dps = 200.0 / 40'000.0 * 180.0 / 3.14159265358979;
+    orbit.altitude_ft = 20'000.0;
+    orbit.rcs_m2 = 50.0;
+    Simulator tangential(p, singleTarget(orbit), 9);
+
+    TargetSpec inbound = orbit;
+    inbound.heading_deg = 180.0;
+    inbound.turnRate_dps = 0.0;
+    Simulator radial(p, singleTarget(inbound), 9);
+
+    const int scans = 30;
+    EXPECT_LE(countPlots(tangential, scans), 9);
+    EXPECT_GE(countPlots(radial, scans), scans - 1);
+}
+
+TEST(RadarPhysics, GroundClutterStaysNearTheRadar) {
+    RadarParams p = noClutter();
+    p.groundClutterPerScan = 50.0;
+    Scenario empty;
+    empty.minimumTraffic = 0;
+    Simulator sim(p, empty, 13);
+    int n = 0;
+    for (int i = 0; i < 400; ++i) {
+        for (const Plot& plot : sim.advance(0.05).plots) {
+            ++n;
+            EXPECT_LE(plot.polar.range_m, p.groundClutterRange_m);
+        }
+    }
+    EXPECT_GT(n, 100);
 }

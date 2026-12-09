@@ -174,8 +174,11 @@ TEST(TrackerIntegration, TracksDefaultScenarioTargets) {
     int considered = 0;
     for (const auto& truth : sim.groundTruth()) {
         const double range = truth.position.norm();
-        if (range < 5'000 || range > 120'000) {
-            continue;
+        const RadarParams radar;
+        const double horizon =
+            radarHorizon_m(radar.antennaHeight_m, truth.altitude_ft * 0.3048);
+        if (range < 5'000 || range > 120'000 || range > horizon) {
+            continue;  // not observable, so not expected to be tracked
         }
         ++considered;
         for (const auto& t : tr.tracks()) {
@@ -188,4 +191,12 @@ TEST(TrackerIntegration, TracksDefaultScenarioTargets) {
     ASSERT_GT(considered, 3);
     // The small drone may legitimately be lost; everything else is held.
     EXPECT_GE(held, considered - 1);
+}
+
+TEST(Tracker, ClutterZoneNeedsMoreHitsToConfirm) {
+    // 5 km from the radar: inside the default 10 km clutter zone.
+    const Tracker four = trackStraightLine(4, {0, 5'000}, {0, 50});
+    EXPECT_TRUE(displayed(four).empty());
+    const Tracker five = trackStraightLine(5, {0, 5'000}, {0, 50});
+    EXPECT_EQ(displayed(five).size(), 1u);
 }
