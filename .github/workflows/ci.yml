@@ -5,7 +5,7 @@ on:
   pull_request:
 
 jobs:
-  build-and-test:
+  linux-gcc:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -32,3 +32,29 @@ jobs:
         with:
           name: gui-smoke-screenshot
           path: build/gui_smoke.png
+
+  # A second compiler and standard library, built in Debug on purpose: MSVC's
+  # checked STL caught undefined behaviour (std::poisson_distribution with a
+  # zero mean) that GCC silently accepted.
+  windows-msvc:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: 'win64_msvc2022_64'
+          cache: true
+
+      - name: Configure
+        run: cmake -S . -B build
+
+      - name: Build (Debug)
+        run: cmake --build build --config Debug
+
+      - name: Unit and smoke tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: ctest --test-dir build -C Debug --output-on-failure
