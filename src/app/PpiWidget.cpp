@@ -2,7 +2,7 @@
 
 #include <QConicalGradient>
 #include <QContextMenuEvent>
-#include <QDateTime>
+#include <QFontMetricsF>
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
@@ -10,9 +10,14 @@
 #include <QWheelEvent>
 
 #include <algorithm>
-#include <array>
 #include <cmath>
+#include <cstddef>
+#include <optional>
+#include <tuple>
+#include <vector>
 
+#include "app/Format.h"
+#include "app/Options.h"
 #include "app/RadarEngine.h"
 #include "app/Theme.h"
 #include "core/Units.h"
@@ -25,14 +30,14 @@ namespace units = radar::units;
 
 namespace {
 
-// Operator range scales in nautical miles; the scope always shows four rings.
-constexpr std::array<double, 5> kRangeScalesNm{5, 10, 20, 40, 80};
-constexpr int kRingCount = 4;
+constexpr int kRingCount = 4;  // on every range scale
+constexpr int kBlinkHalfPeriod_ms = 500;  // 1 Hz
 constexpr double kScopeMarginPx = 34.0;
 constexpr double kSymbolSizePx = 8.0;
 constexpr double kPickRadiusPx = 14.0;
 constexpr double kLeaderSeconds = 60.0;  // velocity leader shows 1 minute ahead
 constexpr double kSweepTrailDeg = 50.0;
+constexpr double kLabelLinePx = 11.0;
 constexpr double kAlertRingPx = kSymbolSizePx + 6.0;
 
 unsigned bit(PpiWidget::Layer l) { return 1u << static_cast<unsigned>(l); }
@@ -76,6 +81,25 @@ void drawIdentityFrame(QPainter& p, QPointF c, Identity id, double s) {
     p.drawPath(path);
 }
 
+// Data block: track number and type (A, H, U, ? once classified), flight
+// level and speed, SSR code if known.
+QStringList labelLines(const Track& t, const std::optional<radar::Classification>& c) {
+    const QString fl =
+        t.altitude_ft ? QString("%1").arg(static_cast<int>(units::feetToFlightLevel(*t.altitude_ft)),
+                                          3, 10, QChar('0'))
+                      : QString("---");
+    QStringList lines{
+        QString("%1%2%3")
+            .arg(t.trackNumber, 4, 10, QChar('0'))
+            .arg(c ? " " + format::classLetter(c->targetClass) : QString())
+            .arg(t.isEmergency() ? " EMRG" : ""),
+        QString("%1 %2").arg(fl).arg(std::lround(units::mpsToKnots(t.speed())))};
+    if (t.squawk) {
+        lines << QString("A%1").arg(*t.squawk, 4, 10, QChar('0'));
+    }
+    return lines;
+}
+
 }  // namespace
 
 PpiWidget::PpiWidget(const RadarEngine& engine, QWidget* parent)
@@ -83,7 +107,8 @@ PpiWidget::PpiWidget(const RadarEngine& engine, QWidget* parent)
       engine_(engine),
       labelFont_(monospaceFont(8.0)),
       overlayFont_(monospaceFont(9.0)),
-      displayRange_m_(units::nmToMetres(kRangeScalesNm.back())),
+      classFont_(monospaceFont(6.5)),
+      displayRange_m_(units::nmToMetres(options::kRangeScalesNm.back())),
       layers_(bit(Layer::RawPlots) | bit(Layer::Trails) | bit(Layer::Labels) |
               bit(Layer::VelocityLeaders) | bit(Layer::AlertRing)) {
     setMouseTracking(true);
@@ -92,6 +117,11 @@ PpiWidget::PpiWidget(const RadarEngine& engine, QWidget* parent)
     setMinimumSize(400, 400);
     updateProjection();
     connect(&engine_, &RadarEngine::updated, this, qOverload<>(&QWidget::update));
+    connect(&blinkTimer_, &QTimer::timeout, this, [this] {
+        blinkOn_ = !blinkOn_;
+        update();
+    });
+    blinkTimer_.start(kBlinkHalfPeriod_ms);
 }
 
 // ---------------------------------------------------------------- settings
@@ -115,7 +145,8 @@ void PpiWidget::setDisplayRange(double metres) {
 
 void PpiWidget::zoomIn() {
     const double nm = units::metresToNm(displayRange_m_);
-    for (auto it = kRangeScalesNm.rbegin(); it != kRangeScalesNm.rend(); ++it) {
+    const auto& scales = options::kRangeScalesNm;
+    for (auto it = scales.rbegin(); it != scales.rend(); ++it) {
         if (*it < nm - 0.01) {
             setDisplayRange(units::nmToMetres(*it));
             return;
@@ -125,7 +156,7 @@ void PpiWidget::zoomIn() {
 
 void PpiWidget::zoomOut() {
     const double nm = units::metresToNm(displayRange_m_);
-    for (double scale : kRangeScalesNm) {
+    for (int scale : options::kRangeScalesNm) {
         if (scale > nm + 0.01) {
             setDisplayRange(units::nmToMetres(scale));
             return;
@@ -152,6 +183,7 @@ void PpiWidget::resizeEvent(QResizeEvent* event) {
 void PpiWidget::updateProjection() {
     projection_ = ScopeProjection(QSizeF(size()), displayRange_m_, kScopeMarginPx);
     staticLayer_ = QPixmap();  // rebuilt lazily on the next paint
+    labelLayout_.reset();
 }
 
 void PpiWidget::rebuildStaticLayer() {
@@ -239,6 +271,7 @@ void PpiWidget::paintEvent(QPaintEvent* /*event*/) {
     clip.addEllipse(projection_.centre(), projection_.radiusPx(), projection_.radiusPx());
     p.setClipPath(clip);
     drawSweep(p);
+    drawCoverage(p);
     if (isLayerVisible(Layer::AlertRing)) {
         drawAlertRing(p);
     }
@@ -246,12 +279,26 @@ void PpiWidget::paintEvent(QPaintEvent* /*event*/) {
         drawPlots(p);
     }
     drawTracks(p);
+    if (isLayerVisible(Layer::Labels)) {
+        drawLabels(p);
+    }
     if (isLayerVisible(Layer::GroundTruth)) {
         drawTruth(p);  // on top, so tracker error is visible against the symbols
     }
     p.restore();
 
     drawOverlay(p);
+}
+
+void PpiWidget::drawCoverage(QPainter& p) const {
+    // Only when the radar's range is set below the display range: beyond the
+    // ring nothing can be detected, which an empty scope would not show.
+    const double range = engine_.sensor().status().settings.range_m;
+    if (range < displayRange_m_) {
+        const double r = range * projection_.pixelsPerMetre();
+        p.setPen(QPen(theme::kGridText, 1.0));
+        p.drawEllipse(projection_.centre(), r, r);
+    }
 }
 
 void PpiWidget::drawAlertRing(QPainter& p) const {
@@ -288,7 +335,7 @@ void PpiWidget::drawSweep(QPainter& p) const {
 void PpiWidget::drawPlots(QPainter& p) const {
     const double now = engine_.now();
     const double persistence =
-        RadarEngine::kPlotPersistenceScans * engine_.sensor().info().rotationPeriod_s;
+        RadarEngine::kPlotPersistenceScans * engine_.sensor().status().settings.rotationPeriod_s;
     p.setPen(Qt::NoPen);
     for (const auto& plot : engine_.recentPlots()) {
         const double age = std::clamp((now - plot.time_s) / persistence, 0.0, 1.0);
@@ -327,10 +374,6 @@ void PpiWidget::drawTracks(QPainter& p) const {
     }
 }
 
-bool PpiWidget::blinkPhaseOn() const {
-    return (QDateTime::currentMSecsSinceEpoch() / 500) % 2 == 0;  // 1 Hz
-}
-
 void PpiWidget::drawTrack(QPainter& p, const Track& t) const {
     const QColor colour = theme::identityColour(t.identity);
     // Extrapolate to "now" so symbols glide smoothly between scan updates
@@ -359,17 +402,28 @@ void PpiWidget::drawTrack(QPainter& p, const Track& t) const {
 
     p.setPen(QPen(colour, 1.8, coasting ? Qt::DotLine : Qt::SolidLine));
     drawIdentityFrame(p, pos, t.identity, kSymbolSizePx);
-    p.setPen(Qt::NoPen);
-    p.setBrush(colour);
-    p.drawEllipse(pos, 1.8, 1.8);
-    p.setBrush(Qt::NoBrush);
+    // Inside the frame: the type letter once classified (as the icon inside
+    // a MIL-STD-2525 frame), else a dot.
+    const auto c = engine_.classification(t.trackNumber);
+    if (c) {
+        p.setFont(classFont_);
+        p.setPen(colour);
+        p.drawText(QRectF(pos.x() - kSymbolSizePx, pos.y() - kSymbolSizePx * 0.75,
+                          2 * kSymbolSizePx, kSymbolSizePx * 1.2),
+                   Qt::AlignCenter, format::classLetter(c->targetClass));
+    } else {
+        p.setPen(Qt::NoPen);
+        p.setBrush(colour);
+        p.drawEllipse(pos, 1.8, 1.8);
+        p.setBrush(Qt::NoBrush);
+    }
 
     // Alert ring: red for emergencies, orange for zone violations.
     // Unacknowledged alerts pulse; acknowledged ones stay as a thin steady ring.
     const auto& alerts = engine_.alerts();
     if (alerts.hasAlert(t.trackNumber)) {
         const QColor ringColour = t.isEmergency() ? theme::kEmergency : theme::kAlertRing;
-        const bool pulse = alerts.hasUnacknowledged(t.trackNumber) && blinkPhaseOn();
+        const bool pulse = alerts.hasUnacknowledged(t.trackNumber) && blinkOn_;
         p.setPen(QPen(ringColour, pulse ? 3.0 : 1.2,
                       t.isEmergency() ? Qt::SolidLine : Qt::DashLine));
         p.drawEllipse(pos, kAlertRingPx, kAlertRingPx);
@@ -380,27 +434,61 @@ void PpiWidget::drawTrack(QPainter& p, const Track& t) const {
         const double s = kSymbolSizePx + 9;
         p.drawRect(QRectF(pos.x() - s, pos.y() - s, 2 * s, 2 * s));
     }
+}
 
-    if (isLayerVisible(Layer::Labels)) {
-        p.setFont(labelFont_);
-        const QString fl =
-            t.altitude_ft ? QString("%1").arg(static_cast<int>(units::feetToFlightLevel(*t.altitude_ft)),
-                                              3, 10, QChar('0'))
-                          : QString("---");
-        const QString line1 = QString("%1%2")
-                                  .arg(t.trackNumber, 4, 10, QChar('0'))
-                                  .arg(t.isEmergency() ? " EMRG" : "");
-        const QString line2 =
-            QString("%1 %2").arg(fl).arg(std::lround(units::mpsToKnots(t.speed())));
-        const QString line3 =
-            t.squawk ? QString("A%1").arg(*t.squawk, 4, 10, QChar('0')) : QString();
+void PpiWidget::drawLabels(QPainter& p) {
+    // Most important first: they get the best positions.
+    std::vector<const Track*> tracks;
+    for (const auto& t : engine_.tracker().tracks()) {
+        const QPointF d = projection_.toScreen(t.predict(engine_.now())) - projection_.centre();
+        if (t.isDisplayed() && std::hypot(d.x(), d.y()) <= projection_.radiusPx()) {
+            tracks.push_back(&t);
+        }
+    }
+    const auto priority = [this](const Track* t) {
+        return std::make_tuple(t->trackNumber != selectedTrack_,
+                               !engine_.alerts().hasAlert(t->trackNumber), t->trackNumber);
+    };
+    std::sort(tracks.begin(), tracks.end(),
+              [&](const Track* a, const Track* b) { return priority(a) < priority(b); });
 
-        p.setPen(t.isEmergency() ? theme::kEmergency : colour);
-        const QPointF origin = pos + QPointF(kSymbolSizePx + 5, -kSymbolSizePx - 4);
-        p.drawText(origin, line1);
-        p.drawText(origin + QPointF(0, 11), line2);
-        if (!line3.isEmpty()) {
-            p.drawText(origin + QPointF(0, 22), line3);
+    const QFontMetricsF fm(labelFont_);
+    std::vector<QStringList> texts;
+    std::vector<LabelLayout::Request> requests;
+    for (const Track* t : tracks) {
+        texts.push_back(labelLines(*t, engine_.classification(t->trackNumber)));
+        double width = 0.0;
+        for (const QString& line : texts.back()) {
+            width = std::max(width, fm.horizontalAdvance(line));
+        }
+        const double height =
+            fm.ascent() + fm.descent() + kLabelLinePx * static_cast<double>(texts.back().size() - 1);
+        requests.push_back(
+            {t->trackNumber, projection_.toScreen(t->predict(engine_.now())), {width, height}});
+    }
+
+    const auto placed =
+        labelLayout_.place(requests, projection_.centre(), projection_.radiusPx());
+
+    p.setFont(labelFont_);
+    for (std::size_t i = placed.size(); i-- > 0;) {  // most important last, on top
+        const LabelLayout::Placement& label = placed[i];
+        const QColor colour = tracks[i]->isEmergency() ? theme::kEmergency
+                                                 : theme::identityColour(tracks[i]->identity);
+        if (label.displaced) {
+            // Connector, starting at the edge of the symbol.
+            const QPointF d = label.connectorEnd - label.anchor;
+            const double length = std::hypot(d.x(), d.y());
+            if (length > kSymbolSizePx) {
+                p.setPen(QPen(theme::kOverlayText, 1.0));  // unlike trails and leaders
+                p.drawLine(label.anchor + d * (kSymbolSizePx / length), label.connectorEnd);
+            }
+        }
+        p.setPen(colour);
+        double y = label.rect.top() + fm.ascent();
+        for (const QString& line : texts[i]) {
+            p.drawText(QPointF(label.rect.left(), y), line);
+            y += kLabelLinePx;
         }
     }
 }
@@ -409,26 +497,59 @@ void PpiWidget::drawOverlay(QPainter& p) const {
     p.setFont(overlayFont_);
     p.setPen(theme::kOverlayText);
 
-    const int simSeconds = static_cast<int>(engine_.now());
-    const QString time = QString("%1:%2:%3")
-                             .arg(simSeconds / 3600, 2, 10, QChar('0'))
-                             .arg((simSeconds / 60) % 60, 2, 10, QChar('0'))
-                             .arg(simSeconds % 60, 2, 10, QChar('0'));
     const double rangeNm = units::metresToNm(displayRange_m_);
     const QStringList lines{
         QString("RANGE %1 NM").arg(rangeNm, 0, 'f', 0),
         QString("RINGS %1 NM").arg(rangeNm / kRingCount, 0, 'g', 3),
-        QString("ANT   %1").arg(engine_.sensor().antennaBearing(), 5, 'f', 1, QChar('0')),
-        QString("T+    %1").arg(time),
+        QString("ANT   %1").arg(format::bearing(engine_.sensor().antennaBearing())),
+        QString("T+    %1").arg(format::simTime(engine_.now())),
     };
     double y = 18;
     for (const auto& line : lines) {
         p.drawText(QPointF(10, y), line);
         y += 14;
     }
+    y += 6;
+    if (engine_.isReplay()) {
+        p.setPen(theme::kSelection);
+        p.drawText(QPointF(10, y), engine_.replayFinished() ? "REPLAY END" : "REPLAY");
+        y += 14;
+    }
     if (engine_.isPaused()) {
         p.setPen(theme::kAlertRing);
-        p.drawText(QPointF(10, y + 6), "FROZEN");
+        p.drawText(QPointF(10, y), "FROZEN");
+    }
+    drawRadarStatus(p);
+}
+
+void PpiWidget::drawRadarStatus(QPainter& p) const {
+    // Top right, right-aligned: mode and parameters, then one line per unit.
+    // A unit with an unacknowledged alarm blinks, like a track alert.
+    const radar::SensorStatus status = engine_.sensor().status();
+    const QFontMetricsF fm(overlayFont_);
+    const double right = width() - 10.0;
+    double y = 18;
+    const auto line = [&](const QString& text, const QColor& colour) {
+        p.setPen(colour);
+        p.drawText(QPointF(right - fm.horizontalAdvance(text), y), text);
+        y += 14;
+    };
+    line(format::radarSettings(status.settings).toUpper(), theme::kOverlayText);
+    const char* names[] = {"ANT", "TX ", "RX ", "SP "};  // padded: the states line up
+    for (radar::Subsystem unit : radar::kSubsystems) {
+        const radar::Health h = status.of(unit);
+        if (engine_.systemAlarms().hasUnacknowledged(unit) && !blinkOn_) {
+            y += 14;
+            continue;
+        }
+        const QString state = QString(radar::toString(h)).toUpper();
+        line(QString("%1 %2").arg(names[static_cast<int>(unit)]).arg(state, -8),
+             theme::healthColour(h));
+    }
+    if (!status.detecting()) {
+        const bool standby = status.settings.mode == radar::RadarMode::Standby;
+        line(standby ? "NOT TRANSMITTING" : "NO RADAR DATA",
+             standby ? theme::kAlertRing : theme::kEmergency);
     }
 }
 

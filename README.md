@@ -10,6 +10,10 @@ tracker or the GUI.
 
 ![Overview](docs/img/overview.png)
 
+Tracks are also classified as Aircraft, Helicopter, UAV or Unknown by a
+random forest trained on **simulated data only**. See
+**[docs/CLASSIFICATION.md](docs/CLASSIFICATION.md)**.
+
 The design brief, **[docs/DESIGN.md](docs/DESIGN.md)**, covers the
 assumptions, the decisions, what was deliberately left out, how AI was
 used, and future directions.
@@ -24,8 +28,35 @@ used, and future directions.
   read by shape as well as colour. Each track has a history trail, a
   60-second velocity leader and a data block (track number, flight level,
   speed, SSR code). Coasting tracks are drawn dashed.
+- Data blocks move out of each other's way. The selected track and tracks
+  with alerts get the best positions, and a thin line connects a moved
+  block to its symbol.
 - A sortable track list that stays in sync with the scope, and a details
   panel for the selected track.
+- A **Radar** panel and a status block on the scope: operating mode
+  (Operate or Standby), antenna speed (10, 15, 20 or 30 rpm) and instrumented
+  range (20, 40, 60 or 81 NM), and the health of the antenna, transmitter,
+  receiver and signal processor. The radar offers these values, and refuses
+  any other.
+- A log with two pages. **Events** lists what happened on the whole scope:
+  new and lost tracks, identity and squawk changes, and alerts raised,
+  acknowledged and cleared. **Track** follows the selected track, with every
+  radar update and event since it first appeared. It stays readable after
+  the track is lost.
+
+**Target classification** (details in [docs/CLASSIFICATION.md](docs/CLASSIFICATION.md))
+- Each track is classified as **Aircraft**, **Helicopter**, **UAV** or
+  **Unknown** from its speed, manoeuvres, altitude and measured radar
+  cross-section (RCS). A random forest makes the prediction, trained in
+  Python (`ml/`) on data from this project's simulator. **It is not
+  validated on real radar data.**
+- The list has a **Class** column (`UAV 87 %`, `Unknown`). The details panel
+  shows the class, its confidence and the RCS. The data block on the scope
+  shows a letter: A, H, U, or ? for Unknown.
+- Below 54 % confidence the answer is Unknown. A class changes only on
+  repeated evidence, so it does not flicker.
+- Classification runs on a worker thread. The model is built into the
+  program; without a model, or with a damaged one, the radar runs as before.
 
 **Operator workflow**
 - Friend, Neutral and Unknown identities are set automatically from IFF.
@@ -33,9 +64,27 @@ used, and future directions.
 - Alerts for emergency squawks (7500/7600/7700) and for unknown or hostile
   tracks inside a configurable range. An unacknowledged alert pulses. Once
   the operator acknowledges it (right-click, or **Ack all** / Ctrl+K), it
-  stays listed but stops pulsing until its condition clears.
+  stays listed but stops pulsing until its condition clears. A changed
+  emergency code raises a new alert, and an unacknowledged alert stays in
+  the status bar as "TRACK LOST" if its track is dropped.
+- Alarms for the radar itself: a degraded or failed unit raises an alarm,
+  listed first in the status bar and in the log, and brings the Radar panel
+  to the front. An alarm stays until it is acknowledged, even if the unit
+  recovers first. The faults are injected by hand in the simulator
+  (Radar panel, **Simulate** column); nothing fails at random.
+- **Recording and replay.** The radar data of the live session is always
+  recorded (the last 4 hours). **Recording** saves it to a file, replays it,
+  or opens a saved file. A replay runs the stored plots through the same
+  tracker, alerts and log, so the picture is computed again rather than
+  played back as images. A replay bar moves through it; the live picture
+  waits until **Back to live**.
 
 **Radar realism (simulator)**
+- The operator's settings change detection: a slower antenna or a shorter
+  range puts more pulses on each target and raises the SNR. A degraded
+  transmitter or receiver costs 6 dB, a degraded antenna triples the bearing
+  error, and a degraded signal processor lets four times as many false
+  alarms through. Standby or any failed unit stops all detection.
 - **Radar horizon** (4/3-earth model): a 300 ft target stays hidden until
   about 55 km, then "pops up".
 - **MTI blind speed**: a target flying across the beam (radial speed near
@@ -82,7 +131,7 @@ ctest --test-dir build --output-on-failure
 |---|---|---|
 | `RADAR_BUILD_GUI` | ON | Build the Qt application and display tests. Turn it off for core and tests only, with no Qt. |
 | `RADAR_BUILD_TESTS` | ON | Build the unit tests and the GUI smoke test. |
-| `RADAR_WARNINGS_AS_ERRORS` | OFF | Treat warnings as errors (CI uses this on Linux). |
+| `RADAR_WARNINGS_AS_ERRORS` | OFF | Treat warnings as errors (CI uses this on both platforms). |
 
 ## Usage
 
@@ -94,23 +143,41 @@ ctest --test-dir build --output-on-failure
 | Zoom | Mouse wheel, `+` / `-`, or the Range box |
 | Freeze / resume | `Space` |
 | Clear the selection | `Esc` |
+| Follow a track in the log | Select it, or double-click one of its events |
+| Show / hide the log | **Log** or `Ctrl+L` |
+| Radar mode, antenna speed, range; simulate a fault | **Radar** panel (`Ctrl+R`) |
+| Save the recording / open one | `Ctrl+S` / `Ctrl+O`, or **Recording** |
+| Move through a replay | Replay bar at the bottom; **Back to live** ends it |
 
 Command line:
 ```
-radar_gui [--seed N] [--range NM] [--truth]
-radar_gui --screenshot out.png [--warmup S] [--select TN] [--acknowledge]   # headless render
+radar_gui [--seed N] [--range NM] [--truth] [--replay FILE] [--fault UNIT] [--model FILE]
+radar_gui --screenshot out.png [--warmup S] [--select TN] [--acknowledge] [--record FILE]   # headless render
 ```
-For headless rendering, set `QT_QPA_PLATFORM=offscreen`.
+`--fault` fails one unit: antenna, transmitter, receiver or processor.
+`--record` saves the recording after `--warmup`.
+`--model` loads another classifier model instead of the built-in one.
+`--range` accepts the operator scales only: 5, 10, 20, 40 or 80. Invalid
+values are rejected with a message and exit code 2.
+For headless rendering, set `QT_QPA_PLATFORM=offscreen`. The saved window
+layout is neither read nor changed by `--screenshot`.
 
 ## Repository layout
 
 ```
-src/core/     Domain logic, plain C++17, no Qt: geometry, simulator, tracker, alerts
-src/app/      Qt front end: engine (timing), PPI widget, scope projection, track model, window
-tests/        GoogleTest: 38 core tests, 5 display-arithmetic tests (+ 1 GUI smoke test)
+src/core/     Domain logic, plain C++17, no Qt: geometry, simulator, tracker, alerts,
+              radar status and alarms, event log, recording and replay,
+              track features, random forest, track classifier
+src/app/      Qt front end: engine (timing), classification service (worker thread),
+              PPI widget, scope projection, label layout, track model, log panel,
+              radar panel, window
+tests/        GoogleTest: 74 core, 16 display-logic and 17 widget tests (+ 1 GUI smoke test)
 tools/        radar_eval: headless tracker accuracy and continuity evaluation
-docs/         Design brief and screenshots
-.github/      CI: Linux/GCC (-Werror) and Windows/MSVC (Debug) builds and tests
+              radar_dataset: simulated training data and track-level classifier evaluation
+ml/           Classifier training (Python, scikit-learn), model report
+models/       Trained classifier: .forest (built into the program) and .onnx
+docs/         Design brief, classification, screenshots
+.github/      CI: Linux/GCC (-Werror) and Windows/MSVC (Debug, /WX) builds and tests
 ```
 
 ## Tracker accuracy

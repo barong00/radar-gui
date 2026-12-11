@@ -2,8 +2,11 @@
 
 #include <QFont>
 #include <QPixmap>
+#include <QTimer>
+#include <QStringList>
 #include <QWidget>
 
+#include "app/LabelLayout.h"
 #include "app/ScopeProjection.h"
 #include "core/Tracker.h"
 
@@ -69,23 +72,29 @@ private:
     void drawBearingScale(QPainter& p) const;
 
     // Dynamic layer.
+    void drawCoverage(QPainter& p) const;
     void drawAlertRing(QPainter& p) const;
     void drawSweep(QPainter& p) const;
     void drawPlots(QPainter& p) const;
     void drawTruth(QPainter& p) const;
     void drawTracks(QPainter& p) const;
     void drawTrack(QPainter& p, const radar::Track& t) const;
+    void drawLabels(QPainter& p);  // not const: remembers label positions
     void drawOverlay(QPainter& p) const;
+    void drawRadarStatus(QPainter& p) const;
 
     // Track number under the given widget position, or 0.
     int trackAt(QPointF pos) const;
-    bool blinkPhaseOn() const;
 
     const RadarEngine& engine_;
     ScopeProjection projection_;
+    LabelLayout labelLayout_;
     QPixmap staticLayer_;
+    QTimer blinkTimer_;  // independent of the engine, so alerts pulse while frozen
+    bool blinkOn_{true};
     QFont labelFont_;
     QFont overlayFont_;
+    QFont classFont_;
     double displayRange_m_;
     int selectedTrack_{0};
     unsigned layers_;

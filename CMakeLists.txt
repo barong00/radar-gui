@@ -53,3 +53,8 @@ endif()
 add_executable(radar_eval tools/TrackerEval.cpp)
 target_link_libraries(radar_eval PRIVATE radar_core)
 radar_set_warnings(radar_eval)
+
+# Synthetic training data for the target classifier (see ml/README.md).
+add_executable(radar_dataset tools/DatasetGen.cpp)
+target_link_libraries(radar_dataset PRIVATE radar_core)
+radar_set_warnings(radar_dataset)

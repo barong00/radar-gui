@@ -10,7 +10,7 @@ together with what I chose not to build and why.
 |---|---|---|
 | **What kind of radar?** | A 2D **air surveillance** radar: a rotating primary radar with a co-located IFF/SSR interrogator, ~80 NM (150 km) instrumented range, 15 rpm, 15 m antenna height. | This is the most widely used kind of radar display. It needs the whole chain: raw plots, tracks, identity and alerts. It is also the domain of the role I am applying for. |
 | **Who uses it?** | A **surveillance or air-defence operator** watching the recognised air picture: identifying tracks, spotting emergencies, reacting to unidentified aircraft near a protected point. | The user drives the requirements. An operator needs a fast, low-clutter display, alerts that do not wear them out, and the final say on identity. |
-| **Where does the data come from?** | A **built-in, seeded simulator** behind an `ISensorSource` interface. | It works anywhere with no network, it is reproducible for testing, and it lets me create exactly the situations the GUI has to handle. A real feed plugs in behind the same interface. |
+| **Where does the data come from?** | A **built-in, seeded simulator** behind an `ISensorSource` interface, or a **recording** of it played through the same interface. | It works anywhere with no network, it is reproducible for testing, and it lets me create exactly the situations the GUI has to handle. A real feed plugs in behind the same interface. Everything the display shows, including radar faults, is simulated. |
 | **What does it run on?** | **Desktop (Linux, Windows), C++17 + Qt 6 Widgets.** | C++/Qt is the common stack for operator consoles in this industry: deterministic, no runtime, mature 2D painting, long-term support. I chose Widgets over QML because a scope is custom painting plus standard tables, and Widgets keeps the code in one language. |
 
 ## 2. Assumptions
@@ -37,20 +37,31 @@ together with what I chose not to build and why.
 ```mermaid
 flowchart LR
     subgraph core["radar_core (C++17, no Qt)"]
-        S["ISensorSource<br/>(Simulator today)"] -- "SweepData<br/>plots per sector" --> T["Tracker<br/>association + α-β filter"]
+        S["ISensorSource<br/>Simulator or ReplaySource"] -- "SweepData<br/>plots per sector" --> T["Tracker<br/>association + α-β filter"]
+        S -- "SweepData + status" --> R["Recorder<br/>last 4 h"]
+        S -- "status" --> Y["SystemMonitor<br/>radar alarms"]
         T -- tracks --> A["AlertMonitor<br/>raise / ack / clear"]
+        T -- tracks --> L["EventLog<br/>events + record per track"]
+        A -- alerts --> L
+        Y -- alarms --> L
     end
     subgraph app["radar_gui (Qt 6 Widgets)"]
         E["RadarEngine<br/>timing; only place state changes"]
         P["PpiWidget<br/>scope view"]
         M["TrackTableModel<br/>track list, 4 Hz"]
+        G["LogPanel<br/>events / followed track, 4 Hz"]
+        C["RadarPanel<br/>control + system status"]
         W["MainWindow<br/>composition"]
     end
     E -- drives --> S
     E -- drives --> T
     E -- drives --> A
+    E -- drives --> L
     E -- "updated()" --> P
     E -- "updated()" --> M
+    E -- "updated()" --> G
+    E -- "updated()" --> C
+    C -- "settings / fault<br/>(signals)" --> E
     P -- "select / identity / ack<br/>(signals)" --> W
     W -- "slots" --> E
 ```
@@ -64,9 +75,12 @@ Key points:
 2. **One seam for data: `ISensorSource`.** The tracker and the GUI never
    know where plots come from. Time is pushed in through `advance(dt)`,
    so the same code runs in real time, faster than real time (×8), or
-   stepped deterministically in tests and in screenshot mode.
+   stepped deterministically in tests and in screenshot mode. The sensor
+   also reports its settings and the health of its units, says which
+   settings it accepts, and refuses others. A recording has no settings to
+   change, so the same panel simply becomes read-only.
 3. **Views are passive, and state changes in exactly one place.**
-   `PpiWidget` and `TrackTableModel` only read. Operator intent (select,
+   `PpiWidget`, `TrackTableModel` and `LogPanel` only read. Operator intent (select,
    set identity, acknowledge, zoom) leaves the views as signals, and only
    `RadarEngine` slots change state.
 4. **One definition of every rule.** The alert conditions live in
@@ -75,12 +89,19 @@ Key points:
 
 ### Threading
 
-Everything runs on the GUI thread. One simulation step (sensor, tracker
-and alerts) takes microseconds: `radar_eval` runs 200 simulated minutes in
+Everything except target classification runs on the GUI thread. One
+simulation step (sensor, tracker and alerts) takes microseconds: `radar_eval` runs 200 simulated minutes in
 about 0.3 s. A worker thread would add locking and snapshot copying for no
 measurable gain. A real network sensor would get its own receiver thread,
 passing `SweepData` to the engine through a queued signal. The interface
 already has the right shape for that.
+
+Target classification is the exception. A model is the part most likely to
+grow (a bigger forest, a neural network), and its cost is not under this
+code's control. So `ClassificationService` runs it on a worker thread that
+owns all classifier state, and the engine only posts feature vectors and
+receives results through the event loop. See
+[CLASSIFICATION.md](CLASSIFICATION.md).
 
 ## 4. Radar model (simulator)
 
@@ -100,6 +121,31 @@ The hand-built scenario (`Scenario.cpp`) exercises every feature: civil
 traffic, a friendly fighter in a hard turn, a friendly aircraft in an
 orbit, a 7700 emergency, a silent low-level pop-up, a helicopter and a
 drone. Random inbound civil traffic keeps the picture busy.
+
+### Radar settings and faults
+
+The operator chooses Operate or Standby, the antenna speed and the
+instrumented range from the values the sensor offers. They are not free
+numbers, because a real radar has a fixed set of modes. Each one has a cost
+as well as a benefit, so the choice means something:
+
+| Setting | Effect in the model |
+|---|---|
+| Antenna 10 / 15 / 20 / 30 rpm | Faster updates, but fewer pulses on each target: SNR changes by 10·log₁₀(period / 4 s). The tracker's scan period follows. |
+| Range 20 / 40 / 60 / 81 NM | A shorter range allows a higher pulse rate: SNR + 10·log₁₀(81 NM / range). Nothing is detected beyond it, and the scope draws the limit. |
+| Standby | The antenna turns, the transmitter is off, nothing is detected. |
+
+Four units have a health: antenna, transmitter, receiver and signal
+processor. A failed unit stops all detection; a failed antenna also stops
+turning. A degraded unit costs performance instead (6 dB for the transmitter
+or receiver, three times the bearing error for the antenna, four times the
+false alarms for the signal processor). Faults never happen at random,
+because that would make runs and tests unrepeatable. An instructor or a
+tester injects them from the Radar panel or with `--fault`.
+
+With the default settings and no faults the simulator makes exactly the
+same random draws as before these features existed, so `radar_eval` gives
+the same figures.
 
 ## 5. Tracker
 
@@ -160,9 +206,58 @@ manoeuvre detection was fooled by single clutter plots.
   the condition returns, it raises a *new* alert. Alerts that pulse
   forever cause alarm fatigue, and alerts that vanish when acknowledged
   hide a problem that is still there.
+- **No alert disappears unseen.** If a track is dropped before its alert is
+  acknowledged, the alert stays in the status bar as "TRACK LOST" until the
+  operator acknowledges it (Ack all). The cost is that a short-lived false
+  track can also leave an alert to acknowledge. A changed emergency code
+  (7600, then 7700) is a new alert, even if the first was acknowledged.
+  Alerts keep pulsing while the picture is frozen.
+- **Radar alarms follow the same life cycle.** A degraded or failed unit
+  raises an alarm. It is listed before the track alerts, because no track
+  can be trusted while the radar is not working, and the unit's line in the
+  status block on the scope blinks until it is acknowledged. A new alarm
+  also brings the Radar panel to the front. If the unit recovers before
+  anyone acknowledged the alarm, the alarm stays, marked "recovered", so a
+  short outage is not missed. A worse fault (degraded, then failed) is a
+  new alarm. **Ack all** acknowledges radar alarms too; the Radar panel has
+  its own Acknowledge button for them alone.
 - **Alerts both on the object and in the list**: a ring on the scope, bold
   rows in the table, and the status bar list. Red means an emergency,
   orange means a zone violation.
+- **Data blocks do not cover each other.** `LabelLayout` places them one by
+  one, in the first free position around the symbol: first the selected
+  track, then tracks with alerts, then the rest. A block keeps its position
+  for as long as it is free, because text that jumps around is harder to
+  read than text in an unusual place. A moved block gets a connector line.
+  I chose a greedy method because it is predictable and cheap. It gives no
+  guarantee in extreme density, where some overlap can remain.
+- **A log for the picture and a record for one track.** The status bar
+  shows what is wrong now. The log answers "what happened, and when?".
+  `EventLog` compares the tracks and alerts with the previous step, so the
+  tracker and the alert rules do not know it exists. Every track is recorded
+  from its first appearance, not from the moment it is selected, because
+  the interesting part is often what came before. A missed scan is routine
+  for a weak target, so coasting appears only in that track's record. In the
+  event list it buried the alerts. The log is kept in memory with fixed
+  limits (2000 events, about 2 hours per track, the last 100 lost tracks).
+- **Recording is always on.** Nobody knows in advance when something worth
+  replaying will happen, so the live sensor data of the last 4 hours is
+  always kept. **Recording** saves it, replays it, or opens a saved file.
+  What is stored is the sensor's output: the plots, and the sensor's settings
+  and health each time they change. Tracks, alerts and the log are not
+  stored. The replay computes them again with the same tracker, so a
+  recording also tests a new tracker on old data. Run with the same time
+  steps, the replay gives exactly the same tracks (a unit test checks this);
+  with the steps of a different frame rate, only the grouping of plots into
+  sweeps can differ. Jumping back in a replay computes the picture again
+  from the start. The
+  operator's identity changes and acknowledgements are not recorded, so a
+  replay shows the automatic identities.
+- **The live picture waits during a replay.** The engine keeps two
+  pipelines, live and replay, and only one runs. Going back to live
+  continues exactly where it stopped. A real radar would keep running, and
+  its alarms would have to reach the operator during a replay; with a
+  simulator, waiting is simpler and loses nothing.
 - **Fixed range scales (5–80 NM) instead of free zoom.** Ring spacing stays
   round and predictable, as on real consoles.
 - **Dark theme with low-saturation grid.** Operators watch the scope for
@@ -196,24 +291,29 @@ manoeuvre detection was fooled by single clutter plots.
 | **Multi-sensor fusion, data links (Link 16)** | Out of scope for a single-radar display. |
 | **Engagement, weapons or threat evaluation** | This is a surveillance display. Threat evaluation and weapon assignment is a separate, safety-critical system. |
 | **Raw video (A-scope, B-scan)** | The operator works from plots and tracks. Signal processing is a separate layer. |
-| **Recording and replay** | Valuable, see future work. The seeded simulator already covers the reproducibility that tests need. |
-| **Label decluttering, movable data blocks** | Overlap in dense traffic is a known gap. A good solution is a layout problem in its own right. |
-| **Localisation, user accounts, persistence beyond window layout** | Not needed to show the core of the product. |
+| **Operator-movable data blocks** | Automatic placement handles the traffic in this scenario. Manual placement needs rules for when an operator's choice gives way to the automatic one. |
+| **Localisation, user accounts, a database** | Not needed to show the core of the product. The log itself is not saved: a saved recording produces it again when replayed. |
+| **Random or scripted equipment failures** | Faults are injected by hand, so every run stays repeatable. A scenario file with timed faults would be the next step for training. |
 | **Bit-exact determinism across compilers** | `std::normal_distribution` differs between standard libraries. Runs are reproducible on one toolchain, which is enough for tests. |
 
 ## 8. Engineering practices
 
 - **Layering**: core (pure C++) → engine (timing, single point of
   mutation) → views (painting). Dependencies point one way only.
-- **Tests**: 38 core GoogleTest cases cover geometry and bearing
+- **Tests**: 63 core GoogleTest cases cover geometry and bearing
   wrap-around, the simulator (Pd, rotation timing, IFF, determinism), the
   radar physics (horizon, MTI notch, ground clutter), the tracker
   (confirmation, clutter zone, coasting, recovery, track separation, a
-  hard turn with a missed scan, identity override), the alert life cycle,
-  and an end-to-end simulator-to-tracker test. Five more tests cover the
-  display arithmetic, and a headless smoke test starts the full GUI.
+  hard turn with a missed scan, identity override), the alert life cycle, the event log,
+  the radar settings, faults and alarms, recording (the file format, damaged
+  files, and replay giving the same tracks), and an end-to-end
+  simulator-to-tracker test. Sixteen more tests cover the display
+  arithmetic, label placement, text formatting and command line validation.
+  Twelve widget tests check that alerts pulse on a frozen scope, that the
+  log pages follow the log, the radar panel, and saving, replaying and
+  leaving a recording; a headless smoke test starts the full GUI.
 - **Two compilers in CI**: Linux/GCC with `-Wall -Wextra -Wpedantic
-  -Wconversion … -Werror`, and Windows/MSVC in **Debug**. The MSVC job is
+  -Wconversion … -Werror`, and Windows/MSVC in **Debug** with `/W4 /WX`. The MSVC job is
   there because of a real bug, described in §9. CI also runs
   `radar_eval` and keeps a smoke-test screenshot.
 - **Code style**: `.clang-format` and `.editorconfig`. Units appear in
@@ -234,7 +334,7 @@ AI (Anthropic's Claude) was used throughout, as the rules allow:
   the CI. I directed the work, and I reviewed, built, ran and questioned
   the results.
 - **Verification**: AI output was never accepted on trust. Every change
-  was built with warnings as errors, unit tested, checked visually using
+  was built with warnings as errors (GCC; later also MSVC), unit tested, checked visually using
   the headless screenshot mode, and measured with `radar_eval`.
   Measurement caught several problems: a display drawing stale positions
   (≈ 480 m error), the jump in false tracks once clutter was added, and a
@@ -246,6 +346,14 @@ AI (Anthropic's Claude) was used throughout, as the rules allow:
   debug STL stopped on it. AI-generated code that passes on one toolchain
   is not proof of correctness, which is why CI now builds with MSVC as
   well.
+- **Target classification**: the AI wrote the dataset generator, the
+  training script and the C++ integration. It also proposed running the
+  forest natively instead of adding ONNX Runtime; I agreed after weighing
+  the dependency cost. The checks are not the AI's word: a C++ test compares
+  the application's predictions with scikit-learn's on 120 reference rows,
+  the ONNX export is checked with ONNX Runtime, and the data is split by
+  scenario so test scenarios are never seen in training. The model is
+  trained on simulated data only, and the documents say so.
 - **Documentation**: the AI drafted this brief and the README from the
   decisions above. I edited them.
 
@@ -257,19 +365,23 @@ constraints, and refusing to trust anything that had not been measured.
 
 1. **An ASTERIX CAT-048 receiver** as a second `ISensorSource`, receiving
    UDP on its own thread.
-2. **Recording and replay** of `SweepData`, for incident analysis and
-   regression tests on real data.
+2. **Replay of real data**: a recording format for an ASTERIX feed, so the
+   same replay serves incident analysis and regression tests on real data.
 3. **A better tracker**: a Kalman filter with range-dependent measurement
    noise, then IMM and Hungarian or JPDA association, each one measured
    against the current `radar_eval` table.
 4. **Geographic display**: WGS-84 site position, coastlines and airspace,
    and an off-centre (panned) scope. Terrain masking would build on the
    same elevation data.
-5. **Label decluttering** and operator-movable data blocks.
-6. **More operator workflow**: polygon zones, track notes and an
-   alert/event log.
+5. **Operator-movable data blocks**, and label placement that also avoids
+   velocity leaders.
+6. **More operator workflow**: polygon zones, track notes, and saving
+   the log to a file.
 7. **Scale**: profile with 1000+ tracks and move to `QOpenGLWidget` if
    needed.
+8. **Target classification on real data**: the classifier is trained and
+   tested on simulated data only. Real recordings with ADS-B truth would be
+   the first step. See [CLASSIFICATION.md](CLASSIFICATION.md#8-future-work).
 
 ## Screenshots
 
@@ -278,6 +390,18 @@ constraints, and refusing to trust anything that had not been measured.
 acknowledged.
 
 ![Overview](img/overview.png)
+
+**Following one track, 40 NM.** Track 0012, a silent fast mover, is selected.
+The log page shows every radar update since it popped up at 00:04:01, and
+its closest range so far.
+
+![Track log](img/track-log.png)
+
+**Crowded centre, 80 NM, after 10 minutes.** Five aircraft are close to the
+radar. The emergency (0010) and the drone (0011) keep the default position,
+and the other three data blocks have moved aside.
+
+![Label placement](img/label-placement.png)
 
 **Selected friendly fighter, 40 NM.** The curved trail shows the hard turn,
 tracked without a break. The details panel shows the identity from IFF,
@@ -290,6 +414,19 @@ the Mode C altitude and the update count.
 and steady. The details panel for the drone says "acknowledged".
 
 ![Alerts acknowledged](img/alerts-acknowledged.png)
+
+**Transmitter failed.** The radar status in the top right says NO RADAR
+DATA, the alarm is the first item in the status bar, and the Radar panel has
+come to the front. The fault has just happened: the tracks will coast, and
+are dropped after 4.5 scans without a plot.
+
+![Transmitter failed](img/transmitter-failed.png)
+
+**Replay.** The same pop-up as below, replayed from a saved recording at
+00:04:06. The replay bar shows the position in the recording, and the log
+is computed again from the recorded plots.
+
+![Replay](img/replay.png)
 
 **Low-level pop-up, 40 NM, truth overlay on.** Track 0012, a silent target
 at 300 ft, appears only at about 28 NM (52 km) because it was below the

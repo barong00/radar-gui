@@ -28,7 +28,7 @@ int countPlots(Simulator& sim, int scans) {
     int n = 0;
     const int steps = scans * 80;
     for (int i = 0; i < steps; ++i) {
-        n += static_cast<int>(sim.advance(sim.info().rotationPeriod_s / 80.0).plots.size());
+        n += static_cast<int>(sim.advance(sim.status().settings.rotationPeriod_s / 80.0).plots.size());
     }
     return n;
 }
@@ -45,7 +45,7 @@ TEST(Simulator, DetectionProbabilityFallsWithRangeAndRisesWithRcs) {
 
 TEST(Simulator, AntennaCompletesOneRotationPerPeriod) {
     Simulator sim(noClutter(), singleTarget({}), 1);
-    const double T = sim.info().rotationPeriod_s;
+    const double T = sim.status().settings.rotationPeriod_s;
     double swept = 0.0;
     for (int i = 0; i < 80; ++i) {
         swept += sim.advance(T / 80.0).sweep_deg;
@@ -65,7 +65,7 @@ TEST(Simulator, StrongTargetIsDetectedOncePerScanNearTruth) {
     int plots = 0;
     const int scans = 10;
     for (int i = 0; i < scans * 80; ++i) {
-        const SweepData s = sim.advance(sim.info().rotationPeriod_s / 80.0);
+        const SweepData s = sim.advance(sim.status().settings.rotationPeriod_s / 80.0);
         for (const Plot& p : s.plots) {
             ++plots;
             EXPECT_NEAR(p.polar.range_m, 40'000.0, 300.0);

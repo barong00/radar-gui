@@ -165,6 +165,7 @@ void Tracker::update(Track& t, const Plot& plot) {
     }
 
     t.lastUpdate_s = plot.time_s;
+    t.rcs_dbsm = plot.rcs_dbsm;
     ++t.hits;
     applyIff(t, plot);
 
@@ -204,6 +205,7 @@ void Tracker::startTentative(const Plot& plot) {
     t.created_s = plot.time_s;
     t.lastUpdate_s = plot.time_s;
     t.hits = 1;
+    t.rcs_dbsm = plot.rcs_dbsm;
     applyIff(t, plot);
     t.history.push_back(plot.position);
     tracks_.push_back(std::move(t));

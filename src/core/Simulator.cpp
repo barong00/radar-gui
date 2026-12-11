@@ -33,11 +33,85 @@ double radialSpeed(Vec2 position, Vec2 velocity) {
 }
 
 Simulator::Simulator(RadarParams params, Scenario scenario, std::uint32_t seed)
-    : params_(params), scenario_(std::move(scenario)), rng_(seed) {
+    : params_(params),
+      active_(params),
+      calibratedReferenceSnr_db_(params.referenceSnr_db),
+      scenario_(std::move(scenario)),
+      rng_(seed),
+      fluctuationRng_(seed ^ 0x9E3779B9u) {
+    status_.settings = {RadarMode::Operate, params_.rotationPeriod_s, params_.maxRange_m};
     for (const auto& spec : scenario_.targets) {
         spawn(spec);
     }
     maintainTraffic();
+}
+
+SensorCapabilities Simulator::capabilities() const {
+    SensorCapabilities c;
+    for (double factor : {1.5, 1.0, 0.75, 0.5}) {  // 10, 15, 20 and 30 rpm
+        c.rotationPeriods_s.push_back(params_.rotationPeriod_s * factor);
+    }
+    for (double nm : {20.0, 40.0, 60.0}) {
+        if (units::nmToMetres(nm) < params_.maxRange_m) {
+            c.ranges_m.push_back(units::nmToMetres(nm));
+        }
+    }
+    c.ranges_m.push_back(params_.maxRange_m);
+    return c;
+}
+
+bool Simulator::configure(const RadarSettings& settings) {
+    const SensorCapabilities allowed = capabilities();
+    const auto contains = [](const std::vector<double>& values, double v) {
+        return std::find(values.begin(), values.end(), v) != values.end();
+    };
+    if (!contains(allowed.rotationPeriods_s, settings.rotationPeriod_s) ||
+        !contains(allowed.ranges_m, settings.range_m)) {
+        return false;
+    }
+    status_.settings = settings;
+    applyStatus();
+    return true;
+}
+
+bool Simulator::simulateFault(Subsystem unit, Health health) {
+    status_.set(unit, health);
+    applyStatus();
+    return true;
+}
+
+void Simulator::applyStatus() {
+    const RadarSettings& s = status_.settings;
+    active_ = params_;
+    active_.rotationPeriod_s = s.rotationPeriod_s;
+    active_.maxRange_m = s.range_m;
+
+    // More pulses on the target raise the SNR: a slower antenna looks longer,
+    // and a shorter range allows a higher pulse rate.
+    active_.referenceSnr_db += 10.0 * std::log10(s.rotationPeriod_s / params_.rotationPeriod_s) +
+                               10.0 * std::log10(params_.maxRange_m / s.range_m);
+    // Same false alarm density over a smaller area.
+    calibratedReferenceSnr_db_ = active_.referenceSnr_db;
+    const double rangeRatio = s.range_m / params_.maxRange_m;
+    active_.falseAlarmsPerScan *= rangeRatio * rangeRatio;
+
+    for (Subsystem unit : kSubsystems) {
+        if (status_.of(unit) != Health::Degraded) {
+            continue;
+        }
+        switch (unit) {
+            case Subsystem::Antenna:
+                active_.bearingSigma_deg *= kDegradedBearingNoiseFactor;
+                break;
+            case Subsystem::Transmitter:
+            case Subsystem::Receiver:
+                active_.referenceSnr_db -= kDegradedPowerLoss_db;
+                break;
+            case Subsystem::SignalProcessor:
+                active_.falseAlarmsPerScan *= kDegradedFalseAlarmFactor;
+                break;
+        }
+    }
 }
 
 void Simulator::spawn(const TargetSpec& spec) {
@@ -48,7 +122,7 @@ SweepData Simulator::advance(double dt_s) {
     SweepData out;
     out.startTime_s = time_s_;
     out.startBearing_deg = antennaBearing_deg_;
-    out.sweep_deg = 360.0 * dt_s / params_.rotationPeriod_s;
+    out.sweep_deg = status_.antennaTurning() ? 360.0 * dt_s / active_.rotationPeriod_s : 0.0;
 
     time_s_ += dt_s;
     moveTargets(dt_s);
@@ -56,8 +130,10 @@ SweepData Simulator::advance(double dt_s) {
     maintainTraffic();
 
     out.endTime_s = time_s_;
-    detectTargets(out);
-    addFalseAlarms(out);
+    if (status_.detecting()) {
+        detectTargets(out);
+        addFalseAlarms(out);
+    }
 
     antennaBearing_deg_ = normalizeBearing(antennaBearing_deg_ + out.sweep_deg);
     return out;
@@ -87,8 +163,8 @@ void Simulator::maintainTraffic() {
 }
 
 Plot Simulator::makePlot(Polar truth, double snr_db) {
-    std::normal_distribution<double> rangeNoise(0.0, params_.rangeSigma_m);
-    std::normal_distribution<double> bearingNoise(0.0, params_.bearingSigma_deg);
+    std::normal_distribution<double> rangeNoise(0.0, active_.rangeSigma_m);
+    std::normal_distribution<double> bearingNoise(0.0, active_.bearingSigma_deg);
 
     Plot plot;
     plot.time_s = time_s_;
@@ -104,14 +180,14 @@ void Simulator::detectTargets(SweepData& out) {
 
     for (const auto& t : targets_) {
         const Polar truth = toPolar(t.position);
-        if (truth.range_m < params_.minRange_m || truth.range_m > params_.maxRange_m) {
+        if (truth.range_m < active_.minRange_m || truth.range_m > active_.maxRange_m) {
             continue;
         }
         if (!bearingInSweep(truth.bearing_deg, out.startBearing_deg, out.sweep_deg)) {
             continue;
         }
-        if (params_.earthCurvature &&
-            truth.range_m > radarHorizon_m(params_.antennaHeight_m,
+        if (active_.earthCurvature &&
+            truth.range_m > radarHorizon_m(active_.antennaHeight_m,
                                            t.spec.altitude_ft * units::kMetresPerFoot)) {
             continue;  // below the horizon: no primary echo and no IFF reply
         }
@@ -119,10 +195,13 @@ void Simulator::detectTargets(SweepData& out) {
             continue;  // missed this scan
         }
 
-        Plot plot = makePlot(truth, signalToNoise_db(params_, truth.range_m, t.spec.rcs_m2));
+        const double snr = signalToNoise_db(active_, truth.range_m, t.spec.rcs_m2);
+        Plot plot = makePlot(truth, snr);
+        std::normal_distribution<double> fluctuation(0.0, t.spec.rcsFluctuation_db);
+        plot.rcs_dbsm = rcsEstimate_dbsm(snr + fluctuation(fluctuationRng_), plot.polar.range_m);
 
         const bool hasTransponder = t.spec.squawk.has_value() || t.spec.mode5;
-        if (hasTransponder && u(rng_) < params_.iffReplyProbability) {
+        if (hasTransponder && u(rng_) < active_.iffReplyProbability) {
             IffReply reply;
             reply.mode3a = t.spec.squawk;
             reply.altitude_ft = std::round(t.spec.altitude_ft / 100.0) * 100.0;
@@ -134,18 +213,18 @@ void Simulator::detectTargets(SweepData& out) {
 }
 
 double Simulator::probabilityOfDetection(const Target& t, Polar truth) const {
-    double pd = detectionProbability(params_, truth.range_m, t.spec.rcs_m2);
+    double pd = detectionProbability(active_, truth.range_m, t.spec.rcs_m2);
     const Vec2 velocity = toCartesian({t.spec.speed_mps, t.heading_deg});
-    if (std::abs(radialSpeed(t.position, velocity)) < params_.mtiNotch_mps) {
-        pd *= params_.mtiNotchPdFactor;
+    if (std::abs(radialSpeed(t.position, velocity)) < active_.mtiNotch_mps) {
+        pd *= active_.mtiNotchPdFactor;
     }
     return pd;
 }
 
 void Simulator::addFalseAlarms(SweepData& out) {
-    addRandomPlots(out, params_.falseAlarmsPerScan, params_.minRange_m, params_.maxRange_m);
-    addRandomPlots(out, params_.groundClutterPerScan, params_.minRange_m,
-                   params_.groundClutterRange_m);
+    addRandomPlots(out, active_.falseAlarmsPerScan, active_.minRange_m, active_.maxRange_m);
+    addRandomPlots(out, active_.groundClutterPerScan, active_.minRange_m,
+                   active_.groundClutterRange_m);
 }
 
 void Simulator::addRandomPlots(SweepData& out, double perScan, double minRange_m,
@@ -168,9 +247,16 @@ void Simulator::addRandomPlots(SweepData& out, double perScan, double minRange_m
         plot.time_s = time_s_;
         plot.polar = {r, b};
         plot.position = toCartesian(plot.polar);
-        plot.snr_db = params_.detectionThreshold_db + u(rng_) * 2.0;
+        plot.snr_db = active_.detectionThreshold_db + u(rng_) * 2.0;
+        plot.rcs_dbsm = rcsEstimate_dbsm(plot.snr_db, r);
         out.plots.push_back(plot);
     }
+}
+
+double Simulator::rcsEstimate_dbsm(double measuredSnr_db, double range_m) const {
+    // The radar equation solved for the RCS, with the radar's own calibration.
+    const double r = std::max(range_m, 1.0);
+    return measuredSnr_db - calibratedReferenceSnr_db_ + 40.0 * std::log10(r / params_.referenceRange_m);
 }
 
 std::vector<TruthTarget> Simulator::groundTruth() const {
@@ -178,7 +264,7 @@ std::vector<TruthTarget> Simulator::groundTruth() const {
     out.reserve(targets_.size());
     for (const auto& t : targets_) {
         out.push_back({t.id, t.position, toCartesian({t.spec.speed_mps, t.heading_deg}),
-                       t.spec.altitude_ft});
+                       t.spec.altitude_ft, t.spec.kind});
     }
     return out;
 }

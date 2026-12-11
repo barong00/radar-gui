@@ -36,6 +36,7 @@ struct Track {
     bool mode5Seen{false};  // ever received an authenticated friendly reply
     std::optional<std::uint16_t> squawk;
     std::optional<double> altitude_ft;
+    double rcs_dbsm{0.0};  // estimate from the latest plot
 
     std::deque<Vec2> history;  // past filtered positions, oldest first
 
@@ -116,6 +117,8 @@ public:
     bool setManualIdentity(int trackNumber, std::optional<Identity> identity);
 
     const TrackerParams& params() const { return params_; }
+    // Follow a change of the antenna's rotation speed.
+    void setScanPeriod(double seconds) { params_.scanPeriod_s = seconds; }
 
 private:
     double gateFor(const Track& t, double dt_s) const;

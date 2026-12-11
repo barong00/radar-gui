@@ -48,6 +48,11 @@ struct RadarParams {
     double groundClutterRange_m{8'000.0};
 };
 
+// Effect of a degraded subsystem. A failed one stops all detection.
+inline constexpr double kDegradedPowerLoss_db = 6.0;         // transmitter or receiver
+inline constexpr double kDegradedBearingNoiseFactor = 3.0;   // antenna
+inline constexpr double kDegradedFalseAlarmFactor = 4.0;     // signal processor
+
 // Maximum line-of-sight range for a target at the given height, using the
 // standard 4/3-earth-radius model for atmospheric refraction:
 //   d[km] = 4.12 * (sqrt(h_antenna[m]) + sqrt(h_target[m]))
@@ -70,8 +75,11 @@ public:
     SweepData advance(double dt_s) override;
     double antennaBearing() const override { return antennaBearing_deg_; }
     double currentTime() const override { return time_s_; }
-    SensorInfo info() const override { return {params_.maxRange_m, params_.rotationPeriod_s}; }
+    SensorStatus status() const override { return status_; }
+    SensorCapabilities capabilities() const override;
+    bool configure(const RadarSettings& settings) override;
     std::vector<TruthTarget> groundTruth() const override;
+    bool simulateFault(Subsystem unit, Health health) override;
 
     const RadarParams& params() const { return params_; }
 
@@ -83,6 +91,7 @@ private:
         double heading_deg;
     };
 
+    void applyStatus();
     void spawn(const TargetSpec& spec);
     void moveTargets(double dt_s);
     void removeDepartedTargets();
@@ -92,10 +101,17 @@ private:
     void addRandomPlots(SweepData& out, double perScan, double minRange_m, double maxRange_m);
     double probabilityOfDetection(const Target& t, Polar truth) const;
     Plot makePlot(Polar truth, double snr_db);
+    double rcsEstimate_dbsm(double measuredSnr_db, double range_m) const;
 
-    RadarParams params_;
+    RadarParams params_;  // as built; its range also bounds the simulated traffic
+    SensorStatus status_;
+    RadarParams active_;  // params_ with the operator's settings and faults applied
+    // The SNR of 1 m^2 at the reference range that the radar believes it has:
+    // it knows its own settings, but not a fault that costs it power.
+    double calibratedReferenceSnr_db_;
     Scenario scenario_;
     std::mt19937 rng_;
+    std::mt19937 fluctuationRng_;  // separate, so detection draws stay as they were
     std::vector<Target> targets_;
     double time_s_{0.0};
     double antennaBearing_deg_{0.0};

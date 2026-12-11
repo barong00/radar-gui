@@ -9,3 +9,6 @@ out/
 .vs/
 CMakeSettings.json
 CMakeUserPresets.json
+.venv/
+dataset.csv
+__pycache__/

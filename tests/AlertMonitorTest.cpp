@@ -73,12 +73,55 @@ TEST(AlertMonitor, AcknowledgementSurvivesUpdatesButNotReRaise) {
     EXPECT_TRUE(m.hasUnacknowledged(3));
 }
 
-TEST(AlertMonitor, AlertClearsWhenTrackIsDropped) {
+TEST(AlertMonitor, AcknowledgedAlertClearsWhenTrackIsDropped) {
     AlertMonitor m(20'000.0);
     m.update({confirmedTrack(9, {0, 5'000}, Identity::Hostile)}, 0.0);
-    EXPECT_TRUE(m.hasAlert(9));
+    EXPECT_TRUE(m.acknowledge(9));
     m.update({}, 4.0);
     EXPECT_TRUE(m.alerts().empty());
+}
+
+TEST(AlertMonitor, UnacknowledgedAlertOutlivesDroppedTrack) {
+    Track t = confirmedTrack(9, {0, 50'000}, Identity::Neutral);
+    t.squawk = std::uint16_t{7700};
+    AlertMonitor m(20'000.0);
+    m.update({t}, 0.0);
+    m.update({}, 20.0);
+    m.update({}, 24.0);
+    ASSERT_EQ(m.alerts().size(), 1u);
+    EXPECT_TRUE(m.alerts()[0].trackLost);
+    EXPECT_EQ(m.alerts()[0].squawk.value_or(0), 7700);  // still describable
+    EXPECT_DOUBLE_EQ(m.alerts()[0].raised_s, 0.0);
+
+    // Gone at once, even if no further update comes (frozen display).
+    m.acknowledgeAll();
+    EXPECT_TRUE(m.alerts().empty());
+}
+
+TEST(AlertMonitor, ChangedEmergencyCodeRaisesNewAlert) {
+    Track t = confirmedTrack(5, {0, 50'000}, Identity::Neutral);
+    t.squawk = std::uint16_t{7600};
+    AlertMonitor m(20'000.0);
+    m.update({t}, 0.0);
+    EXPECT_TRUE(m.acknowledge(5));
+
+    t.squawk = std::uint16_t{7700};
+    m.update({t}, 4.0);
+    ASSERT_EQ(m.alerts().size(), 1u);  // replaces the 7600 alert
+    EXPECT_TRUE(m.hasUnacknowledged(5));
+    EXPECT_DOUBLE_EQ(m.alerts()[0].raised_s, 4.0);
+}
+
+TEST(AlertMonitor, SquawkChangeDoesNotReRaiseZoneViolation) {
+    Track t = confirmedTrack(6, {0, 5'000}, Identity::Hostile);
+    t.squawk = std::uint16_t{1234};
+    AlertMonitor m(20'000.0);
+    m.update({t}, 0.0);
+    EXPECT_TRUE(m.acknowledge(6));
+    t.squawk = std::uint16_t{4321};
+    m.update({t}, 4.0);
+    EXPECT_TRUE(m.hasAlert(6));
+    EXPECT_FALSE(m.hasUnacknowledged(6));
 }
 
 TEST(AlertMonitor, AcknowledgeAllAndUnknownTrack) {

@@ -4,10 +4,17 @@
 
 add_library(radar_core STATIC
     Geometry.cpp
+    RandomForest.cpp
     Types.cpp
     AlertMonitor.cpp
+    EventLog.cpp
+    Recording.cpp
+    SensorStatus.cpp
     Simulator.cpp
     Scenario.cpp
+    SystemMonitor.cpp
+    TrackClassifier.cpp
+    TrackFeatures.cpp
     Tracker.cpp
 )
 

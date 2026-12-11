@@ -7,10 +7,9 @@
 #include <vector>
 
 #include "core/Geometry.h"
+#include "core/Types.h"
 
 namespace radar {
-
-enum class TargetKind : std::uint8_t { Airliner, BusinessJet, Fighter, Helicopter, SmallDrone };
 
 // Initial state and behaviour of one simulated aircraft.
 struct TargetSpec {
@@ -20,6 +19,9 @@ struct TargetSpec {
     double speed_mps{0.0};
     double altitude_ft{0.0};
     double rcs_m2{1.0};          // radar cross section, drives detection probability
+    // Scan-to-scan fluctuation of the measured RCS (1 sigma). Rotor blades
+    // make a helicopter's echo fluctuate more than a jet's.
+    double rcsFluctuation_db{2.0};
 
     // Constant-rate turn applied while turnStart_s <= t < turnEnd_s.
     // A non-zero rate with the default window models a continuous orbit.

@@ -49,7 +49,7 @@ jobs:
           cache: true
 
       - name: Configure
-        run: cmake -S . -B build
+        run: cmake -S . -B build -DRADAR_WARNINGS_AS_ERRORS=ON
 
       - name: Build (Debug)
         run: cmake --build build --config Debug

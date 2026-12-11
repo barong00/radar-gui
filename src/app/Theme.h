@@ -2,6 +2,7 @@
 
 #include <QColor>
 
+#include "core/SensorStatus.h"
 #include "core/Types.h"
 
 // All display colours in one place.
@@ -29,6 +30,15 @@ inline QColor identityColour(radar::Identity id) {
         case radar::Identity::Hostile: return {255, 110, 110};
         case radar::Identity::Neutral: return {170, 255, 170};
         case radar::Identity::Unknown: return {255, 255, 128};
+    }
+    return Qt::white;
+}
+
+inline QColor healthColour(radar::Health h) {
+    switch (h) {
+        case radar::Health::Ok:       return {120, 220, 150};
+        case radar::Health::Degraded: return kAlertRing;
+        case radar::Health::Failed:   return kEmergency;
     }
     return Qt::white;
 }

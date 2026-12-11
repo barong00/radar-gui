@@ -1,0 +1,7 @@
+# Only for retraining the target classifier. The application does not need Python.
+# Versions used for the shipped model (Python 3.11).
+numpy==2.0.2
+scikit-learn==1.9.1
+skl2onnx==1.21.0
+onnx==1.23.2
+onnxruntime==1.32.0

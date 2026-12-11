@@ -8,6 +8,7 @@
 #include <optional>
 #include <vector>
 
+#include "core/TrackClassifier.h"
 #include "core/Tracker.h"
 
 class RadarEngine;
@@ -25,7 +26,7 @@ class TrackTableModel : public QAbstractTableModel {
     Q_OBJECT
 
 public:
-    enum Column { TrackNo, Ident, Status, Squawk, FlightLevel, Range, Bearing, Speed, Course, ColumnCount };
+    enum Column { TrackNo, Ident, Class, Status, Squawk, FlightLevel, Range, Bearing, Speed, Course, ColumnCount };
     static constexpr int TrackNumberRole = Qt::UserRole + 1;
     static constexpr int SortRole = Qt::UserRole + 2;
     static constexpr qint64 kRefreshInterval_ms = 250;
@@ -54,6 +55,7 @@ private:
         double course_deg;
         bool emergency;
         bool unacknowledgedAlert;
+        std::optional<radar::Classification> classification;
     };
 
     QVariant displayValue(const TrackRow& r, int column) const;

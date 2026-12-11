@@ -5,14 +5,28 @@ set(CMAKE_AUTOMOC ON)
 qt_add_executable(radar_gui
     main.cpp
     Theme.h
+    Format.h
+    Options.h
+    LabelLayout.h       LabelLayout.cpp
     ScopeProjection.h
     RadarEngine.h       RadarEngine.cpp
     PpiWidget.h         PpiWidget.cpp
     TrackTableModel.h   TrackTableModel.cpp
+    LogModel.h          LogModel.cpp
+    LogPanel.h          LogPanel.cpp
+    RadarPanel.h        RadarPanel.cpp
+    ClassificationService.h ClassificationService.cpp
     MainWindow.h        MainWindow.cpp
 )
 
 target_link_libraries(radar_gui PRIVATE radar_core Qt6::Widgets)
+
+# The classifier model is built into the program, so there is nothing extra
+# to install. --model loads another file instead.
+qt_add_resources(radar_gui "classifier_model"
+    PREFIX "/models"
+    BASE "${PROJECT_SOURCE_DIR}/models"
+    FILES "${PROJECT_SOURCE_DIR}/models/target_classifier.forest")
 target_include_directories(radar_gui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
 radar_set_warnings(radar_gui)
 

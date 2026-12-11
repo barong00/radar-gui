@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "core/Tracker.h"
@@ -19,6 +20,12 @@ struct Alert {
     AlertType type{AlertType::Emergency};
     double raised_s{0.0};
     bool acknowledged{false};
+    bool trackLost{false};  // the track was dropped before anyone acknowledged
+
+    // What the track looked like when last seen, so the alert can still be
+    // described after the track itself is gone.
+    Identity identity{Identity::Unknown};
+    std::optional<std::uint16_t> squawk;
 };
 
 // Raises, keeps and clears operator alerts, and remembers which ones the
@@ -29,6 +36,12 @@ struct Alert {
 //   operator acknowledges   -> still listed, but steady (no blinking)
 //   condition becomes false -> alert removed
 //   condition true again    -> a *new* unacknowledged alert
+//
+// Two cases must not slip past the operator:
+//   emergency code changes  -> a *new* alert: acknowledging 7600 (radio
+//                              failure) says nothing about a later 7700
+//   track is dropped        -> an unacknowledged alert stays, marked
+//                              trackLost, until acknowledged
 //
 // Qt-free so the rules can be unit tested; the GUI only presents them.
 class AlertMonitor {
@@ -56,7 +69,8 @@ public:
     bool isZoneViolation(const Track& t, double now_s) const;
 
 private:
-    void raiseOrKeep(std::vector<Alert>& next, int trackNumber, AlertType type, double now_s) const;
+    void raiseOrKeep(std::vector<Alert>& next, const Track& t, AlertType type, double now_s) const;
+    void removeAcknowledgedLost();
 
     double zoneRange_m_;
     std::vector<Alert> alerts_;
